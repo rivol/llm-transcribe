@@ -19,8 +19,9 @@ logger = logging.getLogger(__name__)
 class LLMClient:
     """Client for interacting with LLMs via LiteLLM."""
     
-    def __init__(self, model: str = "gemini-2.5-flash"):
+    def __init__(self, model: str = "gemini-2.5-flash", reasoning_effort: str = "low"):
         self.model = model
+        self.reasoning_effort = reasoning_effort
         self.total_cost = 0.0
         self.request_count = 0
         
@@ -52,54 +53,42 @@ Instructions:
 13. Include all speech, even brief responses like "yes", "okay", etc.
 14. Do not add commentary or explanations, only transcribe what is said
 
-IMPORTANT - Non-verbal clues and emotions:
-15. Capture emotions, tone, and non-verbal sounds when clearly audible
-16. Place ALL non-verbal clues in parentheses, e.g., "(sad)", "(laughs)", "(coughs)", "(sighs)"
-17. Verbal speech should NEVER contain parentheses - only use parentheses for non-verbal clues
-18. Place non-verbal clues at the END of each line after the verbal content
-19. You can include multiple non-verbal clues in one set of parentheses, separated by commas: "(coughs, frustrated)"
+IMPORTANT - Non-verbal sounds and emotions (use SPARINGLY):
+15. Capture clearly audible non-verbal SOUNDS in parentheses: (laughs), (coughs), (sighs), (clears throat), (long pause), and relevant background sounds like (phone rings)
+16. Note an emotion/tone ONLY when it is strong and unmistakable from the audio (e.g. clearly excited, upset, joking, or sarcastic). Do NOT label neutral or routine speech, and NEVER infer mood from the words alone. When in doubt, add no tag.
+17. Be conservative: the majority of lines should have NO parenthetical. Tags are the exception, not the norm - do not add a tag to every line.
+18. Verbal speech should NEVER contain parentheses - only use parentheses for non-verbal clues
+19. Place non-verbal clues at the END of each line after the verbal content; combine in one set separated by commas, e.g. "(sighs, frustrated)"
 20. For significant interruptions during speech, create separate timestamped entries
-21. Common non-verbal clues to capture: emotions (happy, sad, frustrated, excited), sounds (laughs, coughs, sighs, clears throat), tone indicators (sarcastic, hesitant, confident), background sounds (phone rings, door closes) if relevant
-22. Be generous in capturing non-verbal information - it adds valuable context
-23. If a speaker's entire turn is non-verbal (just laughing, coughing, etc.), still include it with the timestamp
+21. If a speaker's entire turn is non-verbal (just laughing, coughing, etc.), still include it with the timestamp
 
-Expected output format examples:
+Expected output format examples (note: MOST lines have NO parenthetical - tags are occasional):
 
-With named speakers and non-verbal clues:
-[01:23] John: Welcome everyone to today's meeting. (confident)
-[01:27] Sarah: Thank you, John. I'm excited to be here. (enthusiastic)
-[01:30] John: Great! Let's start with the quarterly review. (clears throat)
+With named speakers:
+[01:23] John: Welcome everyone to today's meeting.
+[01:27] Sarah: Thanks, John. Glad to be here.
+[01:30] John: Let's start with the quarterly review. (clears throat)
 
-With role-based speakers and multiple non-verbal clues:
-[02:15] Manager: How are we tracking against our goals? (serious)
-[02:18] Analyst: We're about 15% ahead of schedule. (proud, excited)
-[02:22] Manager: Excellent news. (pleased, laughs)
+With role-based speakers:
+[02:15] Manager: How are we tracking against our goals?
+[02:18] Analyst: We're about 15% ahead of schedule.
+[02:22] Manager: That's great news. (laughs)
 
-With numerical speakers and various non-verbal clues:
-[03:45] Speaker 1: Do we have the latest figures? (hesitant)
-[03:47] Speaker 2: Yes, I can share those now. (coughs, rustling papers)
-[03:52] Speaker 1: Perfect, go ahead. (encouraging)
+With numbered speakers and a strong, obvious emotion:
+[03:45] Speaker 1: Do we have the latest figures?
+[03:47] Speaker 2: Yes, I can share those now.
+[03:52] Speaker 1: Wait, these numbers are completely wrong. (clearly frustrated)
 
-Breaking up long statements with non-verbal clues:
-[05:10] Speaker 1: Today I want to discuss our quarterly performance and the various metrics we've been tracking. (serious)
-[05:25] Speaker 1: As you can see from the charts, we've exceeded our targets in three key areas. (excited)
-[05:40] Speaker 1: However, there are still some challenges we need to address moving forward. (sighs, concerned)
+Breaking up long statements (no tags needed for neutral content):
+[05:10] Speaker 1: Today I want to discuss our quarterly performance and the metrics we've been tracking.
+[05:25] Speaker 1: As you can see from the charts, we've exceeded our targets in three key areas.
+[05:40] Speaker 1: However, there are still some challenges we need to address. (sighs)
 
-Include brief responses and background sounds:
+Brief responses and non-verbal-only turns:
 [04:10] Speaker 1: Are you ready to proceed?
-[04:11] Speaker 2: Yes. (uncertain)
-[04:12] Speaker 1: Okay, let's continue. (phone rings in background)
-
-Non-verbal only responses:
-[06:15] Speaker 1: What do you think about that proposal?
-[06:16] Speaker 2: (long pause, sighs heavily)
-[06:20] Speaker 2: I'm not sure that's going to work. (frustrated)
-
-Handling interruptions with separate timestamps:
-[07:10] Speaker 1: Let me just get my notes ready.
-[07:12] Speaker 1: (coughs loudly, rustling papers)
-[07:15] Speaker 1: Sorry about that, where were we? (apologetic)
-[07:18] Speaker 2: No problem, you were talking about the budget. (patient, understanding)
+[04:11] Speaker 2: Yes.
+[06:16] Speaker 2: (long pause)
+[06:20] Speaker 2: I'm not sure that's going to work.
 
 When provided with context from a previous chunk:
 - First output the context lines EXACTLY as shown
@@ -108,14 +97,14 @@ When provided with context from a previous chunk:
 
 Example with context:
 Given context:
-[00:30] Speaker 1: The quarterly results show (excited)
-[00:45] Speaker 2: That's interesting (curious)
+[00:30] Speaker 1: The quarterly results show
+[00:45] Speaker 2: That's interesting.
 
 Your output should be:
-[00:30] Speaker 1: The quarterly results show (excited)
-[00:45] Speaker 2: That's interesting (curious)
-[00:48] Speaker 1: significant growth in three key areas (confident)
-[01:03] Speaker 2: Which areas specifically? (eager)
+[00:30] Speaker 1: The quarterly results show
+[00:45] Speaker 2: That's interesting.
+[00:48] Speaker 1: significant growth in three key areas.
+[01:03] Speaker 2: Which areas specifically?
 
 If you are provided with context from a previous chunk, use it to maintain speaker consistency and conversation flow."""
     
@@ -432,7 +421,7 @@ Start your output by repeating the context lines exactly, then add new transcrip
                 messages,
                 max_tokens=16000,  # Generous limit for transcription
                 temperature=0.1,  # Low temperature for consistent transcription
-                reasoning_effort="low",
+                reasoning_effort=self.reasoning_effort,
             )
             
             # Log LLM response in verbose mode
@@ -486,7 +475,7 @@ Start your output by repeating the context lines exactly, then add new transcrip
                 test_messages,
                 max_tokens=10,
                 temperature=0,
-                reasoning_effort="low",
+                reasoning_effort=self.reasoning_effort,
             ).strip()
             logger.debug(f"Test LLM Response: {response_text}")
             logger.info(f"Connection test successful: {response_text}")

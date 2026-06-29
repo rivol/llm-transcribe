@@ -16,7 +16,7 @@ class Config(BaseModel):
     overlap_duration_minutes: int = Field(default=1, description="Overlap duration between chunks in minutes")
     default_model: str = Field(default="gemini-2.5-flash", description="Default LLM model to use")
     supported_formats: List[str] = Field(
-        default=["wav", "mp3", "m4a", "flac", "ogg", "aac"],
+        default=["wav", "mp3", "m4a", "flac", "ogg", "aac", "mp4", "mkv"],
         description="Supported audio formats"
     )
     

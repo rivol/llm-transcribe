@@ -81,6 +81,11 @@ def main(
         "-m", "--model",
         help="LLM model to use for transcription"
     ),
+    effort: str = typer.Option(
+        "low",
+        "--effort",
+        help="Reasoning/thinking effort: minimal, low, medium, high (Gemini 3+ thinkingLevel; maps to budget_tokens on Gemini 2.5)"
+    ),
     output: Optional[Path] = typer.Option(
         None,
         "-o", "--output",
@@ -162,6 +167,7 @@ def main(
     console.print(f"[blue]Input:[/blue] {audio_file}")
     console.print(f"[blue]Output:[/blue] {output}")
     console.print(f"[blue]Model:[/blue] {model}")
+    console.print(f"[blue]Effort:[/blue] {effort}")
     console.print(f"[blue]Chunk Duration:[/blue] {chunk_duration} minutes")
     console.print(f"[blue]Overlap Duration:[/blue] {overlap_duration} minutes")
     console.print(f"[blue]Export Formats:[/blue] {', '.join(export_format_list)}")
@@ -170,7 +176,7 @@ def main(
     
     # Create transcription engine
     try:
-        engine = TranscriptionEngine(config, model)
+        engine = TranscriptionEngine(config, model, effort)
     except Exception as e:
         console.print(f"[red]Error creating transcription engine:[/red] {e}")
         raise typer.Exit(1)
