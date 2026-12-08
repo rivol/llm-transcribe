@@ -1,16 +1,15 @@
 [project]
 name = "llm-transcribe"
-version = "0.1.0"
+version = "0.2.0"
 description = "Audio transcription using Large Language Models"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "audioop-lts>=0.2.1",
-    "litellm>=1.73.6",
+    "litellm==1.109.1",
     "pydantic>=2.11.7",
     "pydub>=0.25.1",
     "rich>=14.0.0",
-    "stamina>=24.2.0",
     "typer>=0.16.0",
 ]
 

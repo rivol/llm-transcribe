@@ -1,12 +1,101 @@
 """Output handling and formatting."""
 
 import logging
+import re
+from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
-from .models import TranscriptionJob, TranscriptionResult
+from .models import TranscriptionJob, TranscriptionLine, TranscriptionResult
 
 logger = logging.getLogger(__name__)
+
+# Overlap merge tuning
+ECHO_TIME_TOLERANCE_S = 10.0  # echoed context line may drift this much from the original
+HANDOVER_SLACK_S = 5.0  # lines this close to the previous chunk's last line count as new
+ECHO_SIMILARITY = 0.85  # fuzzy text match threshold for longer lines
+ECHO_FUZZY_MIN_CHARS = 20
+SHORT_LINE_WORDS = 4  # short lines ("Yeah.") must also match the speaker to count as echo
+
+
+@dataclass
+class MergeStats:
+    """What the overlap merge did to one chunk."""
+
+    chunk_index: int = 0
+    input_lines: int = 0
+    kept: int = 0
+    echo_dropped: int = 0
+    covered_dropped: int = 0
+
+
+def _normalize_text(text: str) -> str:
+    text = text.lower()
+    text = re.sub(r"[^\w\s]", " ", text)
+    return " ".join(text.split())
+
+
+def _is_echo(line: TranscriptionLine, original: TranscriptionLine) -> bool:
+    """Whether ``line`` is the model's echo of ``original`` (a previous-chunk line)."""
+    if abs(line.timestamp - original.timestamp) > ECHO_TIME_TOLERANCE_S:
+        return False
+    a, b = _normalize_text(line.text), _normalize_text(original.text)
+    if not a or not b:
+        return False
+    if a == b:
+        text_match = True
+    elif min(len(a), len(b)) >= ECHO_FUZZY_MIN_CHARS:
+        text_match = SequenceMatcher(None, a, b).ratio() >= ECHO_SIMILARITY
+    else:
+        text_match = False
+    if not text_match:
+        return False
+    if len(a.split()) < SHORT_LINE_WORDS:
+        return _normalize_text(line.speaker) == _normalize_text(original.speaker)
+    return True
+
+
+def merge_chunk_lines(
+    prev_lines: List[TranscriptionLine],
+    cur_lines: List[TranscriptionLine],
+) -> Tuple[List[TranscriptionLine], MergeStats]:
+    """Return the lines of the current chunk to keep, given the previous chunk's lines.
+
+    See ``OutputHandler.merge_results`` for the rules.
+    """
+    stats = MergeStats(input_lines=len(cur_lines))
+    if not prev_lines:
+        stats.kept = len(cur_lines)
+        return list(cur_lines), stats
+
+    prev_last = max(line.timestamp for line in prev_lines)
+    # Only lines near the previous chunk's end can be echoed; the time tolerance in
+    # _is_echo restricts matches to those.
+    candidates = list(prev_lines)
+    consumed = [False] * len(candidates)
+
+    kept: List[TranscriptionLine] = []
+    handed_over = False
+    for line in cur_lines:
+        if line.timestamp <= prev_last + ECHO_TIME_TOLERANCE_S:
+            match_idx = next(
+                (i for i, orig in enumerate(candidates) if not consumed[i] and _is_echo(line, orig)),
+                None,
+            )
+            if match_idx is not None:
+                consumed[match_idx] = True
+                stats.echo_dropped += 1
+                continue
+        if not handed_over:
+            if line.timestamp < prev_last - HANDOVER_SLACK_S:
+                stats.covered_dropped += 1
+                continue
+            handed_over = True
+        kept.append(line)
+
+    stats.kept = len(kept)
+    return kept, stats
 
 
 class OutputHandler:
@@ -42,33 +131,64 @@ class OutputHandler:
         
         return "\n".join(formatted_lines)
     
-    def deduplicate_overlapping_content(self, job: TranscriptionJob) -> List[str]:
-        """Remove duplicate content from overlapping chunks.
-        
+    def merge_results(self, job: TranscriptionJob) -> Tuple[List[TranscriptionLine], List[MergeStats]]:
+        """Merge chunk results into one list of lines, removing overlap duplicates.
+
+        Only the overlap at the start of each chunk is deduplicated. Everything else is
+        kept in the order the model produced it, including lines with equal or slightly
+        out-of-order timestamps (e.g. a backchannel and the reply in the same second).
+
+        For chunk N > 0, with ``prev_last`` = latest timestamp of chunk N-1:
+        - Echo: a line at or before ``prev_last`` (+ tolerance) whose text matches one of
+          chunk N-1's lines in the overlap (normalized text, timestamp within
+          ``ECHO_TIME_TOLERANCE_S``) is the echoed context and is dropped. Each chunk N-1
+          line absorbs at most one echo, so genuine repeats ("Yeah." "Yeah.") survive.
+        - Covered: until the first kept line of chunk N, lines clearly before
+          ``prev_last`` (by more than ``HANDOVER_SLACK_S``) re-transcribe audio that
+          chunk N-1 already covered, and are dropped.
+        - Everything from the first kept line on is kept (except later echo matches).
+
         Args:
             job: TranscriptionJob with results
-            
+
+        Returns:
+            Tuple of (merged lines, per-chunk merge stats)
+        """
+        if not job.results:
+            return [], []
+
+        sorted_results = sorted(job.results, key=lambda r: r.chunk_index)
+
+        merged: List[TranscriptionLine] = []
+        stats: List[MergeStats] = []
+        prev_lines: List[TranscriptionLine] = []
+
+        for result in sorted_results:
+            kept, chunk_stats = merge_chunk_lines(prev_lines, result.lines)
+            chunk_stats.chunk_index = result.chunk_index
+            if chunk_stats.echo_dropped or chunk_stats.covered_dropped:
+                logger.debug(
+                    f"Chunk {result.chunk_index} merge: dropped {chunk_stats.echo_dropped} echoed context "
+                    f"lines and {chunk_stats.covered_dropped} lines already covered by previous chunk"
+                )
+            merged.extend(kept)
+            stats.append(chunk_stats)
+            prev_lines = result.lines
+
+        return merged, stats
+
+    def deduplicate_overlapping_content(self, job: TranscriptionJob) -> List[str]:
+        """Remove duplicate content from overlapping chunks.
+
+        Args:
+            job: TranscriptionJob with results
+
         Returns:
             List of formatted lines with duplicates removed
         """
-        if not job.results:
-            return []
-        
-        # Sort results by chunk index
-        sorted_results = sorted(job.results, key=lambda r: r.chunk_index)
-        
-        all_lines = []
-        last_timestamp_seconds = -1
-        
-        for result in sorted_results:
-            for line in result.lines:
-                # Timestamps are already in seconds as float
-                if line.timestamp > last_timestamp_seconds:
-                    all_lines.append(str(line))
-                    last_timestamp_seconds = line.timestamp
-        
-        return all_lines
-    
+        lines, _ = self.merge_results(job)
+        return [str(line) for line in lines]
+
     def write_transcription_file(self, job: TranscriptionJob, deduplicate: bool = True) -> None:
         """Write transcription to output file.
         
@@ -210,7 +330,13 @@ Performance:
                         for line in result.lines
                     ],
                     "model_used": result.model_used,
-                    "processing_time_seconds": result.processing_time_seconds
+                    "processing_time_seconds": result.processing_time_seconds,
+                    "status": result.status,
+                    "finish_reason": result.finish_reason,
+                    "problems": result.problems,
+                    "parse_stats": result.parse_stats.model_dump() if result.parse_stats else None,
+                    "attempts": len(result.attempts),
+                    "raw_response": result.raw_response,
                 }
                 for result in job.results
             ],

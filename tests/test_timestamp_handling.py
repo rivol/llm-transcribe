@@ -36,9 +36,8 @@ class TestTimestampHandling:
         
         result = client._convert_context_to_relative(context, chunk_start_seconds)
         
-        # Should convert to 00:00 (non-negative)
-        expected = "[00:00] Alice: Previous statement"
-        assert result == expected
+        # Lines before the chunk start are dropped, never clamped to [00:00]
+        assert result == ""
     
     def test_convert_context_to_relative_multiple_timestamps(self):
         """Test converting multiple timestamps in context."""
@@ -107,22 +106,28 @@ class TestTimestampHandling:
         assert lines[1].text == "Hi there"
     
     def test_parse_transcription_response_malformed_line(self):
-        """Test parsing response with malformed line."""
+        """A line without timestamp is a continuation of the previous line."""
         client = LLMClient()
         
         response = "[00:30] Alice: Hello everyone\nMalformed line\n[01:05] Bob: Hi there"
         chunk_start_seconds = 540.0
         
+        lines = client.parse_transcription_response(response, chunk_start_seconds)
+        
+        assert len(lines) == 2
+        assert lines[0].speaker == "Alice"
+        assert lines[0].text == "Hello everyone Malformed line"
+        assert lines[1].speaker == "Bob"
+    
+    def test_parse_transcription_response_untimed_first_line_dropped(self):
+        """An untimed line with no previous line to attach to is dropped with a warning."""
+        client = LLMClient()
+        
         with patch('src.llm_transcribe.llm_client.logger') as mock_logger:
-            lines = client.parse_transcription_response(response, chunk_start_seconds)
-            
-            # Should log warning about malformed line
-            mock_logger.warning.assert_called_once_with("Could not parse line: Malformed line")
-            
-            # Should still parse the valid lines
-            assert len(lines) == 2
-            assert lines[0].speaker == "Alice"
-            assert lines[1].speaker == "Bob"
+            lines = client.parse_transcription_response("Here is the transcript\n[00:30] Bob: Hi", 540.0)
+            mock_logger.warning.assert_called_once_with("Could not parse line: Here is the transcript")
+        assert len(lines) == 1
+        assert lines[0].speaker == "Bob"
     
     def test_parse_transcription_response_timestamp_only(self):
         """Test parsing response with timestamp but no clear speaker/text format."""
@@ -131,17 +136,13 @@ class TestTimestampHandling:
         response = "[00:30] Alice says hello to everyone"
         chunk_start_seconds = 540.0
         
-        with patch('src.llm_transcribe.llm_client.logger') as mock_logger:
-            lines = client.parse_transcription_response(response, chunk_start_seconds)
-            
-            # Should log warning about parsing failure
-            mock_logger.warning.assert_called_once()
-            
-            # Should still extract timestamp and create line
-            assert len(lines) == 1
-            assert lines[0].timestamp == 570.0  # 540 + 30
-            assert lines[0].speaker == "Unknown"
-            assert lines[0].text == "Alice says hello to everyone"
+        lines = client.parse_transcription_response(response, chunk_start_seconds)
+        
+        # Should still extract timestamp and create line
+        assert len(lines) == 1
+        assert lines[0].timestamp == 570.0  # 540 + 30
+        assert lines[0].speaker == "Unknown"
+        assert lines[0].text == "Alice says hello to everyone"
     
     def test_parse_transcription_response_with_colon_in_text(self):
         """Test parsing response with colon in the text."""

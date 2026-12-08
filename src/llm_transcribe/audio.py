@@ -7,6 +7,7 @@ from typing import List
 from pydub import AudioSegment
 from pydub.exceptions import CouldntDecodeError
 
+from . import defaults
 from .models import ChunkData, Config
 
 logger = logging.getLogger(__name__)
@@ -122,6 +123,35 @@ class AudioProcessor:
         buffer = BytesIO()
         chunk.audio_segment.export(buffer, format=format)
         return buffer.getvalue()
+    
+    def export_chunk_for_upload(self, chunk: ChunkData, upload_format: str = None) -> tuple[bytes, str]:
+        """Encode a chunk for sending to the LLM.
+        
+        FLAC: mono, 16-bit, sample rate capped at 16 kHz (kept if the source is lower).
+        WAV: the chunk as-is (previous behaviour).
+        
+        Args:
+            chunk: ChunkData with audio segment
+            upload_format: "flac" or "wav" (default: config.upload_format)
+            
+        Returns:
+            Tuple of (audio bytes, MIME type)
+        """
+        upload_format = upload_format or self.config.upload_format
+        if upload_format == "wav":
+            return self.export_chunk_to_bytes(chunk, "wav"), "audio/wav"
+        if upload_format != "flac":
+            raise ValueError(f"Unsupported upload format: {upload_format}")
+        if chunk.audio_segment is None:
+            raise ValueError("ChunkData has no audio segment")
+        
+        from io import BytesIO
+        segment = chunk.audio_segment.set_channels(1).set_sample_width(2)
+        if segment.frame_rate > defaults.FLAC_MAX_SAMPLE_RATE:
+            segment = segment.set_frame_rate(defaults.FLAC_MAX_SAMPLE_RATE)
+        buffer = BytesIO()
+        segment.export(buffer, format="flac")
+        return buffer.getvalue(), "audio/flac"
     
     def get_audio_info(self, audio: AudioSegment) -> dict:
         """Get information about audio file.

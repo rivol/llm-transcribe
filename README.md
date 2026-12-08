@@ -22,21 +22,78 @@ After installation, the `llm-transcribe` command will be available in your PATH.
 ## Usage
 
 ```sh
-# Simplest way, result will be in audio.txt
+# Simplest way, result will be in audio.txt (defaults: gemini/gemini-4-argon, --effort low)
 llm-transcribe audio.wav
 
-# Specify model and output filename
-llm-transcribe -m gemini-2.5-flash -o audio.out.txt audio.wav
+# Recommended for meetings: name the participants and key terms
+llm-transcribe -m gemini/gemini-4-argon --effort low \
+  -c "Participants: Alice Smith, Bob Jones. Terms: Kubernetes, Terraform, PostgreSQL" \
+  -o meeting.transcript.txt meeting.mkv
+
+# Fallback model (untuned on litellm 1.109.1: thinkingLevel medium)
+llm-transcribe -m gemini/gemini-3.1-pro-preview --effort medium -o meeting.transcript.txt meeting.mkv
 
 # Test setup without processing audio
 llm-transcribe audio.wav --test
 
-# Add context for better transcription
-llm-transcribe -c "Meeting between John and Kate about Q3 revenue projections" audio.wav
-
 # Get help
 llm-transcribe --help
 ```
+
+`gemini-4-argon` is not available on the Gemini API free tier: you need a paid API key. At low effort it costs
+roughly $0.90 per audio hour (December 2026 prices). `gemini/gemini-3.1-pro-preview` works as a fallback.
+
+`-c` matters: without it the model labels people "Speaker 1", "Speaker 2"; with the participants' names
+(e.g. from the calendar invite) and a short terminology list it uses real speaker names and spells
+project/product terms correctly.
+
+Defaults (model, effort, `max_tokens`, timeout, upload format, chunk/overlap durations, retries, Gemini safety
+settings) are defined in one place, `src/llm_transcribe/defaults.py`; `llm-transcribe --help` shows the CLI defaults.
+
+### Request settings
+
+- **Model / effort**: `gemini/gemini-4-argon` at `--effort low` (thinkingLevel low; Google's own default is medium).
+- **`--max-tokens`**: 65536 (Google's gemini-4 default), sent explicitly so it is recorded; capped at the model's
+  limit from litellm's model map. On Gemini it covers thinking *and* transcript.
+- **Temperature**: not sent by default. `--temperature` is passed to models that use it, but dropped for
+  `gemini-4*` (Google: sampling params are ignored and should be removed).
+- **`--timeout`**: 900 s per request (Google recommends >= 15 min for gemini-4).
+- **`--upload-format`**: `flac` (default; mono, <= 16 kHz, lossless, ~10x smaller than WAV) or `wav` (as decoded).
+- **Safety**: for Gemini models all configurable harm categories (harassment, hate speech, sexually explicit,
+  dangerous content) are set to `BLOCK_NONE`, so swearing doesn't get a chunk blocked.
+
+### Effort and litellm version
+
+litellm is pinned (`litellm==1.109.1`) because minor litellm releases have changed what `--effort` sends:
+
+- **Gemini 3+** (e.g. `gemini-3.1-pro-preview`, `gemini-4-argon`): `--effort` maps to `thinkingLevel`
+  (`minimal`/`low`/`medium`/`high`).
+- **Gemini 2.5**: `--effort` maps to a `thinkingBudget` (low 1024, medium 2048, high 4096 tokens).
+- litellm 1.73.6 (llm-transcribe v0.1.1) mapped `--effort` to `thinkingBudget` for *all* Gemini models,
+  so e.g. `gemini-3.1-pro-preview --effort medium` meant a 2048-token budget there, but `thinkingLevel: medium` now.
+
+The effective params litellm derives (incl. `thinkingConfig`) are logged with `-v` and recorded in the raw sidecar.
+On Gemini, thinking tokens count against `--max-tokens` (default 65536).
+
+### Exit codes
+
+- `0`: complete transcript.
+- `1`: error (bad input, setup or export failure, interrupted).
+- `2`: transcript written, but parts of the audio are missing (a chunk failed, or stayed truncated after
+  retries and the next chunk's overlap does not cover the gap). The missing time ranges are printed on stderr.
+
+Chunks are retried (`--chunk-retries`, default 2) on transient API errors (timeouts, connection errors, 429,
+5xx; with 15 s / 60 s backoff), on empty or blocked responses (`finish_reason=content_filter`), when the output
+was truncated (`finish_reason=length`), when more than 10% of its lines could not be placed in time, or when no
+lines were parsed. Auth and bad-request errors fail immediately.
+
+### Raw sidecar
+
+Every run writes `OUT.raw.jsonl` next to the transcript (`meeting.txt` -> `meeting.raw.jsonl`), one JSON object
+per line: a `provenance` record (model, effort, effective litellm params, litellm/tool versions, git sha, prompt
+sha256, chunking), one `chunk` record per chunk (start/end, status, finish_reason, token usage, cost, parse stats,
+context sent, raw model output, and every retry attempt), and a final `summary` record (also printed on stderr).
+The transcript itself keeps the `[HH:MM:SS] Speaker: text` format.
 
 ## How it Works
 
@@ -81,7 +138,7 @@ The transcription output includes timestamps and speaker identification:
 ## Supported Models
 
 Works with any LLM provider supported by LiteLLM:
-- **Gemini**: `gemini-2.5-flash`, `gemini-1.5-pro`
+- **Gemini**: `gemini/gemini-4-argon` (default), `gemini/gemini-3.1-pro-preview`, `gemini/gemini-2.5-flash`
 - **OpenAI**: `gpt-4o`, `gpt-4o-mini`
 - **Anthropic**: `claude-3-5-sonnet`, `claude-3-5-haiku`
 - **And many more**: See [LiteLLM documentation](https://docs.litellm.ai/docs/providers)
@@ -97,8 +154,8 @@ Works with any LLM provider supported by LiteLLM:
 Set your API key as an environment variable:
 
 ```sh
-# For Gemini
-export GOOGLE_API_KEY=your_api_key_here
+# For Gemini (gemini/... models via Google AI Studio)
+export GEMINI_API_KEY=your_api_key_here  # or GOOGLE_API_KEY
 
 # For OpenAI
 export OPENAI_API_KEY=your_api_key_here

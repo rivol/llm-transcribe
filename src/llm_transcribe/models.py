@@ -2,23 +2,31 @@
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from pydantic import BaseModel, Field, validator
 from .timestamp_utils import format_timestamp, parse_timestamp
+from . import defaults
 from pydub import AudioSegment
 
 
 class Config(BaseModel):
     """Application configuration."""
     
-    chunk_duration_minutes: int = Field(default=10, description="Duration of each audio chunk in minutes")
-    overlap_duration_minutes: int = Field(default=1, description="Overlap duration between chunks in minutes")
-    default_model: str = Field(default="gemini-2.5-flash", description="Default LLM model to use")
+    chunk_duration_minutes: int = Field(default=defaults.DEFAULT_CHUNK_DURATION_MINUTES, description="Duration of each audio chunk in minutes")
+    overlap_duration_minutes: int = Field(default=defaults.DEFAULT_OVERLAP_DURATION_MINUTES, description="Overlap duration between chunks in minutes")
+    default_model: str = Field(default=defaults.DEFAULT_MODEL, description="Default LLM model to use")
+    upload_format: str = Field(default=defaults.DEFAULT_UPLOAD_FORMAT, description="Audio format sent to the LLM: flac | wav")
     supported_formats: List[str] = Field(
         default=["wav", "mp3", "m4a", "flac", "ogg", "aac", "mp4", "mkv"],
         description="Supported audio formats"
     )
+    
+    @validator('upload_format')
+    def validate_upload_format(cls, v):
+        if v not in defaults.UPLOAD_FORMATS:
+            raise ValueError(f"Upload format must be one of {', '.join(defaults.UPLOAD_FORMATS)}")
+        return v
     
     @validator('chunk_duration_minutes')
     def validate_chunk_duration(cls, v):
@@ -81,6 +89,51 @@ class TranscriptionLine(BaseModel):
         return f"{self.formatted_timestamp} {self.speaker}: {self.text}"
 
 
+class ParseStats(BaseModel):
+    """How one LLM response was parsed.
+
+    Every non-empty line falls into exactly one of parsed / salvaged / continuation /
+    dropped. ``bad_timestamp`` is the subset of salvaged lines whose timestamp was
+    invalid or outside the chunk and was replaced by the previous line's time.
+    """
+
+    total: int = 0
+    parsed: int = 0  # strict "[MM:SS] Speaker: text"
+    salvaged: int = 0  # lenient format: missing/garbled bracket, bold, [HH:MM:SS], no speaker, bad timestamp
+    continuation: int = 0  # line without timestamp, appended to the previous line
+    bad_timestamp: int = 0
+    dropped: int = 0
+
+    @property
+    def unparsed_ratio(self) -> float:
+        """Share of lines that could not be placed in time reliably."""
+        if not self.total:
+            return 0.0
+        return (self.bad_timestamp + self.continuation + self.dropped) / self.total
+
+    def add(self, other: "ParseStats") -> None:
+        for field in ("total", "parsed", "salvaged", "continuation", "bad_timestamp", "dropped"):
+            setattr(self, field, getattr(self, field) + getattr(other, field))
+
+
+class ChunkAttempt(BaseModel):
+    """One LLM call for a chunk (kept for the raw audit sidecar)."""
+
+    attempt: int = Field(description="1-based attempt number")
+    raw_response: str = Field(default="", description="Raw LLM response text")
+    reasoning_content: Optional[str] = Field(default=None, description="Thought summary returned by the model, if any")
+    finish_reason: Optional[str] = Field(default=None, description="finish_reason reported by the provider")
+    usage: dict = Field(default_factory=dict, description="Token usage reported by the provider")
+    cost: Optional[float] = Field(default=None, description="Cost of the call in USD, if known")
+    parse_stats: Optional["ParseStats"] = Field(default=None)
+    line_count: int = Field(default=0)
+    last_timestamp: Optional[float] = Field(default=None, description="Latest absolute timestamp parsed")
+    problems: List[str] = Field(default_factory=list, description="Why this attempt was not accepted as clean")
+    error: Optional[str] = Field(default=None, description="Exception (type: message) if the call failed")
+    retryable: Optional[bool] = Field(default=None, description="Whether the error was considered transient")
+    processing_time_seconds: float = Field(default=0.0)
+
+
 class TranscriptionResult(BaseModel):
     """Result of transcribing a single chunk."""
     
@@ -89,6 +142,17 @@ class TranscriptionResult(BaseModel):
     raw_response: str = Field(description="Raw LLM response")
     model_used: str = Field(description="LLM model that was used")
     processing_time_seconds: float = Field(description="Time taken to process this chunk")
+    parse_stats: Optional[ParseStats] = Field(default=None, description="Parse statistics for raw_response")
+    status: str = Field(default="ok", description="ok | degraded | truncated | failed")
+    finish_reason: Optional[str] = Field(default=None, description="finish_reason of the selected attempt")
+    problems: List[str] = Field(default_factory=list, description="Problems remaining in the selected attempt")
+    attempts: List[ChunkAttempt] = Field(default_factory=list, description="All LLM attempts for this chunk")
+    selected_attempt: Optional[int] = Field(default=None, description="Attempt number whose output is used")
+    context_sent: Optional[str] = Field(default=None, description="Previous-chunk context passed in (absolute times)")
+    upload_mime_type: Optional[str] = Field(default=None, description="MIME type of the uploaded chunk audio")
+    upload_bytes: Optional[int] = Field(default=None, description="Size of the uploaded chunk audio (before base64)")
+    chunk_start_seconds: Optional[float] = Field(default=None)
+    chunk_end_seconds: Optional[float] = Field(default=None)
     
     @validator('processing_time_seconds')
     def validate_processing_time(cls, v):
@@ -101,14 +165,14 @@ class TranscriptionResult(BaseModel):
         """Get the full transcription text."""
         return "\n".join(str(line) for line in self.lines)
     
-    def get_last_minute_context(self, chunk_duration_minutes: int = 10) -> str:
-        """Extract the last minute of transcription for context."""
+    def get_last_minute_context(self, chunk_duration_minutes: int = 10, overlap_duration_minutes: int = 1) -> str:
+        """Extract the overlap (last ``overlap_duration_minutes``) of transcription for context."""
         if not self.lines:
             return ""
         
-        # Calculate the last minute timestamp
-        chunk_start_minutes = self.chunk_index * (chunk_duration_minutes - 1)  # Account for overlap
-        last_minute_start_seconds = (chunk_start_minutes + chunk_duration_minutes - 1) * 60
+        # Start of the overlap with the next chunk = start of the next chunk
+        step_minutes = chunk_duration_minutes - overlap_duration_minutes
+        last_minute_start_seconds = (self.chunk_index + 1) * step_minutes * 60
         
         # Find lines from the last minute (timestamps are already in seconds)
         context_lines = []
@@ -150,6 +214,38 @@ class TranscriptionJob(BaseModel):
             return 0.0
         return (self.completed_at - self.started_at).total_seconds()
     
+    def missing_ranges(self, min_gap_seconds: float = 1.0) -> List[Tuple[float, float]]:
+        """Time ranges of the audio that no chunk transcribed.
+
+        A failed chunk (or one with no result) covers nothing; a truncated chunk covers
+        only up to its last line; the overlap with neighbouring chunks may fill the gap.
+        """
+        if not self.chunks:
+            return []
+        by_index = {r.chunk_index: r for r in self.results}
+        covered: List[Tuple[float, float]] = []
+        for chunk in self.chunks:
+            result = by_index.get(chunk.chunk_index)
+            if result is None or result.status == "failed" or not result.lines:
+                continue
+            end = chunk.end_time_seconds
+            if result.status == "truncated":
+                end = max(line.timestamp for line in result.lines)
+            covered.append((chunk.start_time_seconds, end))
+        covered.sort()
+
+        total_start = min(c.start_time_seconds for c in self.chunks)
+        total_end = max(c.end_time_seconds for c in self.chunks)
+        missing: List[Tuple[float, float]] = []
+        cursor = total_start
+        for start, end in covered:
+            if start - cursor >= min_gap_seconds:
+                missing.append((cursor, start))
+            cursor = max(cursor, end)
+        if total_end - cursor >= min_gap_seconds:
+            missing.append((cursor, total_end))
+        return missing
+
     @property
     def final_transcription(self) -> str:
         """Get the final merged transcription."""

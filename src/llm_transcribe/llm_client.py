@@ -1,38 +1,274 @@
 """LLM client using LiteLLM."""
 
 import base64
+import hashlib
 import logging
 import re
 import time
-from typing import List, Optional
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence
 
 import litellm
-import stamina
 from litellm import completion, completion_cost
 
-from .models import ChunkData, TranscriptionLine, TranscriptionResult
+from . import defaults
+from .models import ChunkAttempt, ChunkData, ParseStats, TranscriptionLine, TranscriptionResult
 from .timestamp_utils import format_timestamp, parse_timestamp_from_text
 
 logger = logging.getLogger(__name__)
+
+@dataclass
+class LLMCall:
+    """Outcome of one successful completion() call."""
+
+    text: str
+    finish_reason: Optional[str] = None
+    usage: dict = field(default_factory=dict)
+    cost: Optional[float] = None
+    reasoning_content: Optional[str] = None
+
+
+# Indirection so tests can skip the retry backoff
+_sleep = time.sleep
+
+
+class EmptyResponseError(ValueError):
+    """The model returned no text (e.g. blocked: finish_reason=content_filter)."""
+
+    def __init__(self, finish_reason: Optional[str], usage: Optional[dict] = None, cost: Optional[float] = None):
+        super().__init__(f"Empty response from LLM (finish_reason={finish_reason})")
+        self.finish_reason = finish_reason
+        self.usage = usage or {}
+        self.cost = cost
+
+
+# Never worth retrying: bad request, auth, missing model / permission
+_NON_RETRYABLE_ERRORS = (
+    litellm.AuthenticationError,
+    litellm.BadRequestError,
+    litellm.NotFoundError,
+    litellm.PermissionDeniedError,
+)
+# Transient: timeouts, connection problems, rate limits, 5xx, empty/blocked responses
+_RETRYABLE_ERRORS = (
+    litellm.Timeout,
+    litellm.APIConnectionError,
+    litellm.RateLimitError,
+    litellm.ServiceUnavailableError,
+    litellm.InternalServerError,
+    litellm.BadGatewayError,
+    EmptyResponseError,
+)
+
+
+def is_retryable_error(error: Exception) -> bool:
+    """Whether a failed chunk request is worth retrying."""
+    if isinstance(error, _NON_RETRYABLE_ERRORS):
+        return False
+    if isinstance(error, _RETRYABLE_ERRORS):
+        return True
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    return False
+
+
+def _provider(model: str) -> Optional[str]:
+    try:
+        return litellm.get_llm_provider(model)[1]
+    except Exception:
+        return None
+
+
+def is_gemini_model(model: str) -> bool:
+    """Gemini via Google AI Studio (gemini/...) or Vertex AI."""
+    return "gemini" in model.split("/")[-1].lower() and _provider(model) in ("gemini", "vertex_ai", "vertex_ai_beta")
+
+
+def ignores_sampling_params(model: str) -> bool:
+    """Models that ignore temperature/top_p/top_k (Google: remove them for gemini-4)."""
+    return model.split("/")[-1].lower().startswith("gemini-4")
+
+
+def gemini_safety_settings() -> List[dict]:
+    """litellm `safety_settings` (sent as Gemini safetySettings) with every category at BLOCK_NONE."""
+    return [
+        {"category": category, "threshold": defaults.GEMINI_SAFETY_THRESHOLD}
+        for category in defaults.GEMINI_SAFETY_CATEGORIES
+    ]
+
+
+def _usage_dict(response) -> dict:
+    """Token usage of a litellm response as a plain JSON-serializable dict."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return {}
+    try:
+        return usage.model_dump(exclude_none=True)
+    except Exception:
+        try:
+            return dict(usage)
+        except Exception:
+            return {}
+
+
+CONTEXT_PROMPT_TEMPLATE = """Context from previous chunk:
+{context}
+
+IMPORTANT INSTRUCTIONS:
+1. First, output the context above EXACTLY as shown (verbatim)
+2. Then, continue transcribing from where the context ends
+3. Maintain speaker consistency throughout
+4. The context helps you understand the conversation flow and speaker identities
+
+Start your output by repeating the context lines exactly, then add new transcription."""
+
+NO_CONTEXT_PROMPT = "Please transcribe this audio chunk. Start timestamps from [00:00], use [MM:SS] format, and increment naturally."
+
+MEETING_CONTEXT_TEMPLATE = "\n\nAdditional context for this meeting:\n{meeting_context}\n\nUse this context to better understand the conversation and improve transcription accuracy."
+
+
+# A relative timestamp may exceed the chunk length by this much before it's treated as garbled
+TIMESTAMP_RANGE_SLACK_S = 30.0
+MAX_SPEAKER_CHARS = 40
+MAX_SPEAKER_WORDS = 6
+
+# Timestamp at line start: "[MM:SS]", "[M:SS]", "[HH:MM:SS]", also with a missing or garbled
+# closing bracket ("[05:37: Speaker 1: ...", "[05:37 Speaker 1: ...").
+_TS_RE = re.compile(
+    r"^\[\s*(?P<ts>\d{1,2}:\d{2}(?::\d{2})?)\s*(?P<close>\]|\)|:(?!\d)|(?=\s)|$)\s*(?P<rest>.*)$"
+)
+_STRICT_RE = re.compile(r"^\[\d{1,2}:\d{2}\]\s*[^:]+:\s")
+# "Speaker: text" - the colon must not be followed by a digit, so "12:30 PM" is not a speaker
+_SPEAKER_RE = re.compile(r"^(?P<speaker>[^:]+?)\s*:(?!\d)\s*(?P<text>.*)$")
+
+
+def _timestamp_to_seconds(ts: str) -> Optional[float]:
+    parts = [int(p) for p in ts.split(":")]
+    if len(parts) == 2:
+        minutes, seconds = parts
+        hours = 0
+    else:
+        hours, minutes, seconds = parts
+        if minutes >= 60:
+            return None
+    if seconds >= 60:
+        return None
+    return float(hours * 3600 + minutes * 60 + seconds)
+
+
+def _split_speaker(rest: str) -> tuple[Optional[str], str]:
+    """Split "Speaker: text" into (speaker, text); (None, rest) if there is no valid speaker."""
+    m = _SPEAKER_RE.match(rest)
+    if not m:
+        return None, rest
+    speaker = m.group("speaker").strip(" *_-\t")
+    if not speaker or len(speaker) > MAX_SPEAKER_CHARS or len(speaker.split()) > MAX_SPEAKER_WORDS:
+        return None, rest
+    return speaker, m.group("text").strip()
+
+
+def parse_transcript_text(
+    response_text: str,
+    chunk_start_seconds: float,
+    chunk_duration_seconds: Optional[float] = None,
+) -> tuple[List[TranscriptionLine], ParseStats]:
+    """Parse an LLM response into lines with absolute timestamps, plus parse stats.
+
+    Accepts ``[MM:SS]``, ``[M:SS]`` and ``[HH:MM:SS]`` (relative to the chunk), a missing or
+    garbled closing bracket, and markdown bold. A timestamp outside the chunk
+    (0 .. duration + slack) or with invalid values is treated as garbled and gets the
+    previous line's time. A line without a timestamp is appended to the previous line.
+    A "speaker" longer than ~40 chars / 6 words is treated as text (speaker "Unknown").
+    """
+    stats = ParseStats()
+    lines: List[TranscriptionLine] = []
+    strict_flags: List[bool] = []  # parallel to lines: strict format (parsed) vs salvaged
+    max_relative = None
+    if chunk_duration_seconds is not None:
+        max_relative = chunk_duration_seconds + TIMESTAMP_RANGE_SLACK_S
+
+    for raw_line in response_text.strip().split("\n"):
+        line = raw_line.strip()
+        if not line or line.startswith("```"):
+            continue
+        stats.total += 1
+        clean = line.replace("**", "").strip()
+        clean = re.sub(r"^[-*+]\s+(?=\[)", "", clean)
+
+        m = _TS_RE.match(clean)
+        if not m:
+            if lines:
+                prev = lines[-1]
+                prev.text = f"{prev.text} {clean}".strip() if prev.text else clean
+                stats.continuation += 1
+                logger.debug(f"Continuation line appended to previous: {line}")
+            else:
+                stats.dropped += 1
+                logger.warning(f"Could not parse line: {line}")
+            continue
+
+        strict = clean == line and bool(_STRICT_RE.match(line))
+        rest = m.group("rest").lstrip(":-– \t")
+        speaker, text = _split_speaker(rest)
+        if speaker is None:
+            speaker, strict = "Unknown", False
+
+        relative = _timestamp_to_seconds(m.group("ts"))
+        bad_ts = relative is None or relative < 0 or (max_relative is not None and relative > max_relative)
+        if bad_ts:
+            timestamp = lines[-1].timestamp if lines else chunk_start_seconds
+            stats.bad_timestamp += 1
+            logger.debug(f"Garbled/out-of-range timestamp, using previous line's time: {line}")
+        else:
+            timestamp = chunk_start_seconds + relative
+
+        if not (strict and not bad_ts):
+            logger.debug(f"Salvaged line: {line}")
+        lines.append(TranscriptionLine(timestamp=timestamp, speaker=speaker, text=text))
+        strict_flags.append(strict and not bad_ts)
+
+    # A timestamp+speaker line whose text never arrived (no continuation) carries nothing
+    kept: List[TranscriptionLine] = []
+    for ln, is_strict in zip(lines, strict_flags):
+        if not ln.text.strip():
+            stats.dropped += 1
+            logger.warning(f"Dropping line without text: {ln}")
+        elif is_strict:
+            stats.parsed += 1
+            kept.append(ln)
+        else:
+            stats.salvaged += 1
+            kept.append(ln)
+
+    return kept, stats
 
 
 class LLMClient:
     """Client for interacting with LLMs via LiteLLM."""
     
-    def __init__(self, model: str = "gemini-2.5-flash", reasoning_effort: str = "low"):
+    def __init__(
+        self,
+        model: str = defaults.DEFAULT_MODEL,
+        reasoning_effort: str = defaults.DEFAULT_EFFORT,
+        max_tokens: int = defaults.DEFAULT_MAX_TOKENS,
+        temperature: Optional[float] = defaults.DEFAULT_TEMPERATURE,
+        chunk_retries: int = defaults.DEFAULT_CHUNK_RETRIES,
+        retry_backoff_seconds: Sequence[float] = defaults.RETRY_BACKOFF_SECONDS,
+        timeout: float = defaults.DEFAULT_TIMEOUT_SECONDS,
+    ):
         self.model = model
         self.reasoning_effort = reasoning_effort
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.chunk_retries = chunk_retries
+        self.retry_backoff_seconds = tuple(retry_backoff_seconds)
+        self.timeout = timeout
         self.total_cost = 0.0
         self.request_count = 0
-        
-        # Define which exceptions should be retried
-        self.retryable_exceptions = (
-            litellm.RateLimitError,
-            litellm.APIConnectionError,
-            litellm.ServiceUnavailableError,
-            litellm.Timeout,
-            litellm.APIError,  # Generic API errors that might be temporary
-        )
+        self._cost_warning_logged = False
+        self._effective_params_logged = False
+        self._temperature_note_logged = False
         
         # System message for transcription
         self.system_message = """You are a professional transcriptionist. Your task is to transcribe audio content with high accuracy, including both verbal speech and non-verbal clues.
@@ -108,6 +344,27 @@ Your output should be:
 
 If you are provided with context from a previous chunk, use it to maintain speaker consistency and conversation flow."""
     
+    @property
+    def prompt_sha256(self) -> str:
+        """Hash of the system message and prompt templates (meeting context excluded)."""
+        payload = "\n---\n".join(
+            [self.system_message, CONTEXT_PROMPT_TEMPLATE, NO_CONTEXT_PROMPT, MEETING_CONTEXT_TEMPLATE]
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    
+    def effective_request_params(self) -> dict:
+        """The provider-specific params litellm derives from request_params().
+        
+        E.g. for Gemini: max_output_tokens, temperature and thinkingConfig. This is what
+        --effort actually means for the model (thinkingBudget vs thinkingLevel depends on
+        the litellm version and model).
+        """
+        try:
+            model, provider, _, _ = litellm.get_llm_provider(self.model)
+            return litellm.get_optional_params(model=model, custom_llm_provider=provider, **self.request_params())
+        except Exception as e:
+            return {"error": f"could not map params: {e}"}
+    
     def encode_audio_to_base64(self, audio_bytes: bytes) -> str:
         """Encode audio bytes to base64 string.
         
@@ -119,7 +376,8 @@ If you are provided with context from a previous chunk, use it to maintain speak
         """
         return base64.b64encode(audio_bytes).decode('utf-8')
     
-    def create_messages(self, audio_bytes: bytes, chunk_start_seconds: float, context: Optional[str] = None, meeting_context: Optional[str] = None) -> List[dict]:
+    def create_messages(self, audio_bytes: bytes, chunk_start_seconds: float, context: Optional[str] = None, meeting_context: Optional[str] = None,
+                        mime_type: str = "audio/wav") -> List[dict]:
         """Create message array for LLM API.
         
         Args:
@@ -127,6 +385,7 @@ If you are provided with context from a previous chunk, use it to maintain speak
             chunk_start_seconds: Start time of this chunk in seconds
             context: Optional context from previous chunk
             meeting_context: Optional context about the meeting for better transcription
+            mime_type: MIME type of audio_bytes (audio/flac, audio/wav)
             
         Returns:
             List of message dictionaries
@@ -134,7 +393,7 @@ If you are provided with context from a previous chunk, use it to maintain speak
         # Create system message with optional meeting context
         system_content = self.system_message
         if meeting_context:
-            system_content += f"\n\nAdditional context for this meeting:\n{meeting_context}\n\nUse this context to better understand the conversation and improve transcription accuracy."
+            system_content += MEETING_CONTEXT_TEMPLATE.format(meeting_context=meeting_context)
         
         messages = [
             {
@@ -144,22 +403,12 @@ If you are provided with context from a previous chunk, use it to maintain speak
         ]
         
         # Create the main transcription prompt with relative timing instructions
-        if context:
-            # Convert context timestamps to be relative to this chunk
-            relative_context = self._convert_context_to_relative(context, chunk_start_seconds)
-            transcription_prompt = f"""Context from previous chunk:
-{relative_context}
-
-IMPORTANT INSTRUCTIONS:
-1. First, output the context above EXACTLY as shown (verbatim)
-2. Then, continue transcribing from where the context ends
-3. Maintain speaker consistency throughout
-4. The context helps you understand the conversation flow and speaker identities
-
-Start your output by repeating the context lines exactly, then add new transcription."""
+        relative_context = self._convert_context_to_relative(context, chunk_start_seconds) if context else ""
+        if relative_context:
+            transcription_prompt = CONTEXT_PROMPT_TEMPLATE.format(context=relative_context)
         else:
-            # First chunk - normal prompt
-            transcription_prompt = "Please transcribe this audio chunk. Start timestamps from [00:00], use [MM:SS] format, and increment naturally."
+            # First chunk (or no usable context) - normal prompt
+            transcription_prompt = NO_CONTEXT_PROMPT
         
         # Add audio using Gemini's expected format
         audio_base64 = self.encode_audio_to_base64(audio_bytes)
@@ -173,7 +422,7 @@ Start your output by repeating the context lines exactly, then add new transcrip
                 {
                     "type": "file",
                     "file": {
-                        "file_data": f"data:audio/wav;base64,{audio_base64}"
+                        "file_data": f"data:{mime_type};base64,{audio_base64}"
                     }
                 }
             ]
@@ -184,75 +433,89 @@ Start your output by repeating the context lines exactly, then add new transcrip
     def _convert_context_to_relative(self, context: str, chunk_start_seconds: float) -> str:
         """Convert absolute timestamps in context to relative timestamps for current chunk.
         
+        Lines from before the chunk start are dropped rather than clamped to [00:00]:
+        the model echoes context verbatim, so a clamped line comes back as a duplicate
+        at the chunk start.
+        
         Args:
-            context: Context string with absolute timestamps
+            context: Context string with absolute [HH:MM:SS] timestamps
             chunk_start_seconds: Start time of current chunk in seconds
             
         Returns:
-            Context string with relative timestamps
+            Context string with relative [MM:SS] timestamps ("" if nothing is left)
         """
-        def convert_timestamp(match):
-            timestamp_str = match.group(1)  # HH:MM:SS
-            try:
-                time_parts = timestamp_str.split(':')
-                absolute_seconds = int(time_parts[0]) * 3600 + int(time_parts[1]) * 60 + int(time_parts[2])
-                
-                # Convert to relative seconds
-                relative_seconds = absolute_seconds - chunk_start_seconds
-                
-                # Ensure non-negative (context should be from end of previous chunk)
-                if relative_seconds < 0:
-                    relative_seconds = 0
-                
-                # Convert back to MM:SS format for LLM
-                minutes = int(relative_seconds // 60)
-                seconds = int(relative_seconds % 60)
-                return f"[{minutes:02d}:{seconds:02d}]"
-            except (ValueError, IndexError):
-                # Return original if parsing fails
-                return match.group(0)
+        pattern = re.compile(r'\[(\d{2}):(\d{2}):(\d{2})\]')
         
-        # Replace all timestamps [HH:MM:SS] with relative versions
-        return re.sub(r'\[(\d{2}:\d{2}:\d{2})\]', convert_timestamp, context)
+        def convert_timestamp(match):
+            absolute_seconds = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + int(match.group(3))
+            relative_seconds = absolute_seconds - chunk_start_seconds
+            minutes = int(relative_seconds // 60)
+            seconds = int(relative_seconds % 60)
+            return f"[{minutes:02d}:{seconds:02d}]"
+        
+        converted = []
+        for line in context.split("\n"):
+            match = pattern.search(line)
+            if match:
+                absolute_seconds = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + int(match.group(3))
+                if absolute_seconds < chunk_start_seconds:
+                    logger.debug(f"Dropping context line from before chunk start: {line}")
+                    continue
+            converted.append(pattern.sub(convert_timestamp, line))
+        return "\n".join(converted).strip()
     
-    def _make_llm_call_with_retry(self, messages: List[dict], **kwargs) -> str:
-        """Make LLM API call with retry logic.
+    def _call_llm(self, messages: List[dict], **kwargs) -> "LLMCall":
+        """Make one completion() call (no retries; transcribe_chunk retries the chunk).
         
         Args:
             messages: List of message dictionaries
             **kwargs: Additional arguments for completion()
             
         Returns:
-            Response text from LLM
+            LLMCall with response text, finish_reason, usage and cost
             
         Raises:
-            Exception: If all retries fail or non-retryable error occurs
+            EmptyResponseError: if the response has no text (e.g. finish_reason=content_filter)
+            Exception: litellm errors; see is_retryable_error()
         """
-        @stamina.retry(on=self.retryable_exceptions + (ValueError,), attempts=3, wait_initial=1.0, wait_max=10.0)
-        def _call_llm():
-            response = completion(
-                model=self.model,
-                messages=messages,
-                **kwargs
-            )
+        response = completion(
+            model=self.model,
+            messages=messages,
+            **kwargs
+        )
 
-            # Track cost and request count even for invalid responses
-            cost = completion_cost(completion_response=response)
+        # Track cost and request count even for invalid responses
+        cost = self._response_cost(response)
+        if cost is not None:
             self.total_cost += cost
-            self.request_count += 1
+        self.request_count += 1
 
-            # Check for empty response
-            response_text = response.choices[0].message.content
-            if not response_text or not response_text.strip():
-                raise ValueError("Empty response from LLM")
-            
-            return response_text
+        choice = response.choices[0]
+        finish_reason = getattr(choice, "finish_reason", None)
+        usage = _usage_dict(response)
+        logger.debug(f"LLM finish_reason={finish_reason}, usage={usage}")
+
+        response_text = choice.message.content
+        if not response_text or not response_text.strip():
+            raise EmptyResponseError(finish_reason, usage, cost)
         
+        return LLMCall(
+            text=response_text,
+            finish_reason=finish_reason,
+            usage=usage,
+            cost=cost,
+            reasoning_content=getattr(choice.message, "reasoning_content", None),
+        )
+    
+    def _response_cost(self, response) -> Optional[float]:
+        """Cost of a response via litellm's price map; None (with one warning) if unknown."""
         try:
-            return _call_llm()
+            return completion_cost(completion_response=response)
         except Exception as e:
-            logger.error(f"LLM call failed after retries: {e}")
-            raise
+            if not self._cost_warning_logged:
+                logger.warning(f"Could not compute cost for model {self.model}: {e}")
+                self._cost_warning_logged = True
+            return None
     
     def _convert_relative_to_absolute_seconds(self, relative_timestamp: str, chunk_start_seconds: float) -> float:
         """Convert relative timestamp to absolute seconds.
@@ -320,74 +583,50 @@ Start your output by repeating the context lines exactly, then add new transcrip
             else:
                 logger.debug(f"  Message {i+1} ({role}): {content}")
     
-    def parse_transcription_response(self, response_text: str, chunk_start_seconds: float) -> List[TranscriptionLine]:
-        """Parse LLM response into TranscriptionLine objects.
-        
-        Args:
-            response_text: Raw response from LLM with relative timestamps
-            chunk_start_seconds: Start time of chunk to convert relative to absolute timestamps
-            
-        Returns:
-            List of TranscriptionLine objects with absolute timestamps
+    def parse_transcription_response(self, response_text: str, chunk_start_seconds: float,
+                                     chunk_duration_seconds: Optional[float] = None) -> List[TranscriptionLine]:
+        """Parse LLM response into TranscriptionLine objects with absolute timestamps.
+
+        See ``parse_transcript_text`` for the accepted formats.
         """
-        lines = []
-        
-        # Split response into lines
-        raw_lines = response_text.strip().split('\n')
-        
-        for line in raw_lines:
-            line = line.strip()
-            if not line:
-                continue
-            
-            # Try to parse timestamp and speaker
-            # Expected format: [MM:SS] or [M:SS] Speaker: text
-            match = re.match(r'\[(\d{1,2}:\d{2})\]\s*([^:]+):\s*(.+)', line)
-            
-            if match:
-                relative_timestamp = f"[{match.group(1)}]"
-                speaker = match.group(2).strip()
-                text = match.group(3).strip()
-                
-                # Convert relative timestamp to absolute seconds
-                absolute_seconds = self._convert_relative_to_absolute_seconds(relative_timestamp, chunk_start_seconds)
-                
-                lines.append(TranscriptionLine(
-                    timestamp=absolute_seconds,
-                    speaker=speaker,
-                    text=text
-                ))
-            else:
-                # If parsing fails, log warning and try to extract what we can
-                logger.warning(f"Could not parse line: {line}")
-                
-                # Try to find at least a timestamp
-                timestamp_match = re.search(r'\[(\d{1,2}:\d{2})\]', line)
-                if timestamp_match:
-                    relative_timestamp = f"[{timestamp_match.group(1)}]"
-                    # Convert relative timestamp to absolute seconds
-                    absolute_seconds = self._convert_relative_to_absolute_seconds(relative_timestamp, chunk_start_seconds)
-                    
-                    # Use the rest as speaker + text
-                    remaining = line.replace(timestamp_match.group(0), '').strip()
-                    if ':' in remaining:
-                        parts = remaining.split(':', 1)
-                        speaker = parts[0].strip()
-                        text = parts[1].strip()
-                    else:
-                        speaker = "Unknown"
-                        text = remaining
-                    
-                    lines.append(TranscriptionLine(
-                        timestamp=absolute_seconds,
-                        speaker=speaker,
-                        text=text
-                    ))
-        
+        lines, _ = parse_transcript_text(response_text, chunk_start_seconds, chunk_duration_seconds)
         return lines
     
-    def transcribe_chunk(self, chunk: ChunkData, audio_bytes: bytes, context: Optional[str] = None, meeting_context: Optional[str] = None) -> TranscriptionResult:
+    def _attempt_problems(self, attempt: ChunkAttempt) -> List[str]:
+        """Reasons an attempt should be retried (empty list = clean)."""
+        problems = []
+        if attempt.error is not None:
+            problems.append(f"error: {attempt.error}")
+            return problems
+        if attempt.finish_reason == "length":
+            problems.append("truncated (finish_reason=length)")
+        elif attempt.finish_reason not in (None, "stop"):
+            problems.append(f"finish_reason={attempt.finish_reason}")
+        if attempt.line_count == 0:
+            problems.append("no lines parsed")
+        elif attempt.parse_stats and attempt.parse_stats.unparsed_ratio > defaults.UNPARSED_RETRY_RATIO:
+            problems.append(f"{attempt.parse_stats.unparsed_ratio:.0%} unparsed lines")
+        return problems
+    
+    @staticmethod
+    def _attempt_rank(attempt: ChunkAttempt) -> tuple:
+        """Sort key for picking the best attempt: higher is better."""
+        stats = attempt.parse_stats
+        unparsed = stats.unparsed_ratio if stats else 1.0
+        return (
+            attempt.line_count > 0,
+            attempt.finish_reason != "length",
+            unparsed <= defaults.UNPARSED_RETRY_RATIO,
+            attempt.line_count,
+        )
+    
+    def transcribe_chunk(self, chunk: ChunkData, audio_bytes: bytes, context: Optional[str] = None, meeting_context: Optional[str] = None,
+                         mime_type: str = "audio/wav") -> TranscriptionResult:
         """Transcribe a single audio chunk.
+        
+        The chunk is retried (up to ``chunk_retries`` extra times) if the response was
+        truncated (finish_reason=length), had more than 10% unparsed lines, or produced no
+        lines. The best attempt is used; all attempts are kept on the result.
         
         Args:
             chunk: ChunkData object
@@ -396,64 +635,153 @@ Start your output by repeating the context lines exactly, then add new transcrip
             meeting_context: Optional context about the meeting for better transcription
             
         Returns:
-            TranscriptionResult object
+            TranscriptionResult object (status ok | degraded | truncated | failed)
         """
         start_time = time.time()
+        chunk_duration = chunk.end_time_seconds - chunk.start_time_seconds
         
+        messages = self.create_messages(audio_bytes, chunk.start_time_seconds, context, meeting_context, mime_type)
+        
+        logger.info(f"Transcribing chunk {chunk.chunk_index} with model {self.model}")
+        if context:
+            logger.debug(f"Using context: {context[:100]}...")
+        if meeting_context:
+            logger.debug(f"Using meeting context: {meeting_context[:100]}...")
+        
+        # Log message structure without the actual audio data
+        logger.debug(f"Sending {len(messages)} messages, audio size: {len(audio_bytes)} bytes")
+        self._log_llm_messages(messages)
+        
+        if not self._effective_params_logged:
+            logger.debug(f"Effective request params for {self.model}: {self.effective_request_params()}")
+            self._effective_params_logged = True
+        
+        attempts: List[ChunkAttempt] = []
+        parsed_lines: dict = {}
+        max_attempts = 1 + max(0, self.chunk_retries)
+        for attempt_no in range(1, max_attempts + 1):
+            attempt_start = time.time()
+            attempt = ChunkAttempt(attempt=attempt_no)
+            try:
+                call = self._call_llm(messages, timeout=self.timeout, **self.request_params())
+                attempt.raw_response = call.text
+                attempt.finish_reason = call.finish_reason
+                attempt.usage = call.usage
+                attempt.cost = call.cost
+                attempt.reasoning_content = call.reasoning_content
+                logger.debug(f"LLM Response:\n{call.text}")
+                
+                lines, parse_stats = parse_transcript_text(call.text, chunk.start_time_seconds, chunk_duration)
+                attempt.parse_stats = parse_stats
+                attempt.line_count = len(lines)
+                attempt.last_timestamp = max((ln.timestamp for ln in lines), default=None)
+                parsed_lines[attempt_no] = lines
+            except Exception as e:
+                logger.error(f"Error transcribing chunk {chunk.chunk_index} (attempt {attempt_no}): {e}")
+                attempt.error = f"{type(e).__name__}: {e}"
+                attempt.retryable = is_retryable_error(e)
+                if isinstance(e, EmptyResponseError):
+                    attempt.finish_reason = e.finish_reason
+                    attempt.usage = e.usage
+                    attempt.cost = e.cost
+            attempt.processing_time_seconds = time.time() - attempt_start
+            attempt.problems = self._attempt_problems(attempt)
+            attempts.append(attempt)
+            
+            if not attempt.problems:
+                break
+            if attempt.error is not None and not attempt.retryable:
+                logger.error(f"Chunk {chunk.chunk_index}: non-retryable error, giving up")
+                break
+            if attempt_no < max_attempts:
+                wait = 0.0
+                if attempt.error is not None and self.retry_backoff_seconds:
+                    # Transient API error: back off before retrying
+                    wait = self.retry_backoff_seconds[min(attempt_no - 1, len(self.retry_backoff_seconds) - 1)]
+                logger.warning(
+                    f"Chunk {chunk.chunk_index} attempt {attempt_no}/{max_attempts}: "
+                    f"{'; '.join(attempt.problems)} - retrying" + (f" in {wait:.0f}s" if wait else "")
+                )
+                if wait:
+                    _sleep(wait)
+        
+        processing_time = time.time() - start_time
+        best = max(attempts, key=self._attempt_rank)
+        lines = parsed_lines.get(best.attempt, [])
+        
+        if best.error is not None or not lines:
+            status = "failed"
+        elif best.finish_reason == "length":
+            status = "truncated"
+        elif best.problems:
+            status = "degraded"
+        else:
+            status = "ok"
+        
+        logger.info(
+            f"Transcribed chunk {chunk.chunk_index}: {len(lines)} lines in {processing_time:.2f}s"
+            + (f" ({len(attempts)} attempts)" if len(attempts) > 1 else "")
+        )
+        stats = best.parse_stats
+        if stats and (stats.salvaged or stats.continuation or stats.dropped):
+            logger.warning(
+                f"Chunk {chunk.chunk_index} parse: {stats.parsed} parsed, {stats.salvaged} salvaged "
+                f"({stats.bad_timestamp} bad timestamps), {stats.continuation} continuation, "
+                f"{stats.dropped} dropped"
+            )
+        if status != "ok":
+            logger.warning(f"Chunk {chunk.chunk_index} {status}: {'; '.join(best.problems)}")
+        elif best.last_timestamp is not None:
+            tail_gap = chunk.end_time_seconds - best.last_timestamp
+            if tail_gap > defaults.TAIL_GAP_WARN_SECONDS:
+                logger.warning(
+                    f"Chunk {chunk.chunk_index}: last line at {format_timestamp(best.last_timestamp)}, "
+                    f"{tail_gap:.0f}s before chunk end {format_timestamp(chunk.end_time_seconds)} "
+                    f"(trailing silence, or output stopped early?)"
+                )
+        
+        return TranscriptionResult(
+            chunk_index=chunk.chunk_index,
+            lines=lines,
+            raw_response=best.raw_response if best.error is None else f"Error: {best.error}",
+            model_used=self.model,
+            processing_time_seconds=processing_time,
+            parse_stats=best.parse_stats,
+            status=status,
+            finish_reason=best.finish_reason,
+            problems=best.problems,
+            attempts=attempts,
+            selected_attempt=best.attempt,
+            chunk_start_seconds=chunk.start_time_seconds,
+            chunk_end_seconds=chunk.end_time_seconds,
+        )
+    
+    def _max_tokens_for_model(self) -> int:
+        """--max-tokens, capped at the model's max output tokens if litellm knows it."""
         try:
-            # Create messages
-            messages = self.create_messages(audio_bytes, chunk.start_time_seconds, context, meeting_context)
-            
-            logger.info(f"Transcribing chunk {chunk.chunk_index} with model {self.model}")
-            if context:
-                logger.debug(f"Using context: {context[:100]}...")
-            if meeting_context:
-                logger.debug(f"Using meeting context: {meeting_context[:100]}...")
-            
-            # Log message structure without the actual audio data
-            logger.debug(f"Sending {len(messages)} messages, audio size: {len(audio_bytes)} bytes")
-            
-            # Log messages in verbose mode (excluding audio data)
-            self._log_llm_messages(messages)
-            
-            # Make API call with retry logic
-            response_text = self._make_llm_call_with_retry(
-                messages,
-                max_tokens=16000,  # Generous limit for transcription
-                temperature=0.1,  # Low temperature for consistent transcription
-                reasoning_effort=self.reasoning_effort,
-            )
-            
-            # Log LLM response in verbose mode
-            logger.debug(f"LLM Response:\n{response_text}")
-            
-            # Parse transcription lines (convert relative timestamps to absolute)
-            lines = self.parse_transcription_response(response_text, chunk.start_time_seconds)
-            
-            processing_time = time.time() - start_time
-            
-            logger.info(f"Transcribed chunk {chunk.chunk_index}: {len(lines)} lines in {processing_time:.2f}s")
-            
-            return TranscriptionResult(
-                chunk_index=chunk.chunk_index,
-                lines=lines,
-                raw_response=response_text,
-                model_used=self.model,
-                processing_time_seconds=processing_time
-            )
-            
-        except Exception as e:
-            processing_time = time.time() - start_time
-            logger.error(f"Error transcribing chunk {chunk.chunk_index}: {e}")
-            
-            # Return empty result with error info
-            return TranscriptionResult(
-                chunk_index=chunk.chunk_index,
-                lines=[],
-                raw_response=f"Error: {str(e)}",
-                model_used=self.model,
-                processing_time_seconds=processing_time
-            )
+            limit = litellm.get_model_info(self.model).get("max_output_tokens")
+        except Exception:
+            limit = None
+        if isinstance(limit, int) and 0 < limit < self.max_tokens:
+            return limit
+        return self.max_tokens
+    
+    def request_params(self) -> dict:
+        """Parameters passed to litellm.completion() for transcription requests."""
+        params = {
+            "max_tokens": self._max_tokens_for_model(),
+            "reasoning_effort": self.reasoning_effort,
+        }
+        if self.temperature is not None:
+            if ignores_sampling_params(self.model):
+                if not self._temperature_note_logged:
+                    logger.debug(f"Not sending temperature={self.temperature}: {self.model} ignores sampling params")
+                    self._temperature_note_logged = True
+            else:
+                params["temperature"] = self.temperature
+        if is_gemini_model(self.model):
+            params["safety_settings"] = gemini_safety_settings()
+        return params
     
     def test_connection(self) -> bool:
         """Test if the LLM client can connect and make a simple request.
@@ -470,13 +798,9 @@ Start your output by repeating the context lines exactly, then add new transcrip
             # Log test messages in verbose mode
             self._log_llm_messages(test_messages)
             
-            # Use retry logic for connection test
-            response_text = self._make_llm_call_with_retry(
-                test_messages,
-                max_tokens=10,
-                temperature=0,
-                reasoning_effort=self.reasoning_effort,
-            ).strip()
+            # max_tokens includes thinking tokens on Gemini, so 10 would leave no room for text
+            params = {**self.request_params(), "max_tokens": 2048}
+            response_text = self._call_llm(test_messages, timeout=self.timeout, **params).text.strip()
             logger.debug(f"Test LLM Response: {response_text}")
             logger.info(f"Connection test successful: {response_text}")
             return True
