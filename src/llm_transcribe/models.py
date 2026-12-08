@@ -73,6 +73,9 @@ class TranscriptionLine(BaseModel):
     timestamp: float = Field(description="Timestamp in seconds from start of audio")
     speaker: str = Field(description="Speaker name or identifier")
     text: str = Field(description="Transcribed text")
+    timestamp_guessed: bool = Field(
+        default=False, description="Timestamp was garbled/out of range and copied from the previous line"
+    )
     
     @validator('timestamp')
     def validate_timestamp(cls, v):
@@ -102,6 +105,7 @@ class ParseStats(BaseModel):
     salvaged: int = 0  # lenient format: missing/garbled bracket, bold, [HH:MM:SS], no speaker, bad timestamp
     continuation: int = 0  # line without timestamp, appended to the previous line
     bad_timestamp: int = 0
+    absolute_timestamp: int = 0  # salvaged: out of relative range but valid as absolute time
     dropped: int = 0
 
     @property
@@ -112,7 +116,7 @@ class ParseStats(BaseModel):
         return (self.bad_timestamp + self.continuation + self.dropped) / self.total
 
     def add(self, other: "ParseStats") -> None:
-        for field in ("total", "parsed", "salvaged", "continuation", "bad_timestamp", "dropped"):
+        for field in ("total", "parsed", "salvaged", "continuation", "bad_timestamp", "absolute_timestamp", "dropped"):
             setattr(self, field, getattr(self, field) + getattr(other, field))
 
 
@@ -143,12 +147,13 @@ class TranscriptionResult(BaseModel):
     model_used: str = Field(description="LLM model that was used")
     processing_time_seconds: float = Field(description="Time taken to process this chunk")
     parse_stats: Optional[ParseStats] = Field(default=None, description="Parse statistics for raw_response")
-    status: str = Field(default="ok", description="ok | degraded | truncated | failed")
+    status: str = Field(default="ok", description="ok | degraded | truncated | failed | silent")
     finish_reason: Optional[str] = Field(default=None, description="finish_reason of the selected attempt")
     problems: List[str] = Field(default_factory=list, description="Problems remaining in the selected attempt")
     attempts: List[ChunkAttempt] = Field(default_factory=list, description="All LLM attempts for this chunk")
     selected_attempt: Optional[int] = Field(default=None, description="Attempt number whose output is used")
     context_sent: Optional[str] = Field(default=None, description="Previous-chunk context passed in (absolute times)")
+    reused: bool = Field(default=False, description="Taken from an earlier run's sidecar (--resume / --from-sidecar)")
     upload_mime_type: Optional[str] = Field(default=None, description="MIME type of the uploaded chunk audio")
     upload_bytes: Optional[int] = Field(default=None, description="Size of the uploaded chunk audio (before base64)")
     chunk_start_seconds: Optional[float] = Field(default=None)
@@ -193,15 +198,20 @@ class TranscriptionJob(BaseModel):
     context: Optional[str] = Field(default=None, description="Extra context about the meeting for better transcription")
     chunks: List[ChunkData] = Field(default_factory=list, description="Audio chunks")
     results: List[TranscriptionResult] = Field(default_factory=list, description="Transcription results")
+    loudness: Optional[List[Optional[float]]] = Field(
+        default=None, description="Per-second RMS level of the recording in dBFS (None = digital silence)"
+    )
     started_at: Optional[datetime] = Field(default=None, description="When the job started")
     completed_at: Optional[datetime] = Field(default=None, description="When the job completed")
     
-    @validator('input_file')
-    def validate_input_file(cls, v):
-        if not v.exists():
-            raise ValueError(f"Input file does not exist: {v}")
-        return v
-    
+    def silence_map(self):
+        """SilenceMap for this recording, or None without loudness data."""
+        if not self.loudness:
+            return None
+        from .silence import SilenceMap
+
+        return SilenceMap(self.loudness)
+
     @property
     def is_completed(self) -> bool:
         """Check if the job is completed."""
@@ -217,8 +227,11 @@ class TranscriptionJob(BaseModel):
     def missing_ranges(self, min_gap_seconds: float = 1.0) -> List[Tuple[float, float]]:
         """Time ranges of the audio that no chunk transcribed.
 
-        A failed chunk (or one with no result) covers nothing; a truncated chunk covers
-        only up to its last line; the overlap with neighbouring chunks may fill the gap.
+        - ok: covers the whole chunk; silent: too (there is nothing to transcribe);
+        - truncated / degraded: only up to its last line with a real timestamp (except a
+          degraded chunk that finished normally and only has giant lines);
+        - failed, or no result: nothing.
+        The overlap with neighbouring chunks may fill the gap.
         """
         if not self.chunks:
             return []
@@ -226,11 +239,23 @@ class TranscriptionJob(BaseModel):
         covered: List[Tuple[float, float]] = []
         for chunk in self.chunks:
             result = by_index.get(chunk.chunk_index)
-            if result is None or result.status == "failed" or not result.lines:
+            if result is None:
+                continue
+            if result.status == "silent":
+                covered.append((chunk.start_time_seconds, chunk.end_time_seconds))
+                continue
+            if result.status == "failed" or not result.lines:
                 continue
             end = chunk.end_time_seconds
-            if result.status == "truncated":
-                end = max(line.timestamp for line in result.lines)
+            only_long_lines = result.problems and all(p.startswith("long lines") for p in result.problems)
+            if result.status == "degraded" and result.finish_reason in (None, "stop") and only_long_lines:
+                # Complete output, just coarse lines: the audio is covered (long_lines is reported)
+                pass
+            elif result.status in ("truncated", "degraded"):
+                timed = [line.timestamp for line in result.lines if not line.timestamp_guessed]
+                if not timed:
+                    continue
+                end = max(timed)
             covered.append((chunk.start_time_seconds, end))
         covered.sort()
 

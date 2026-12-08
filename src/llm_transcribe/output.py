@@ -1,7 +1,9 @@
 """Output handling and formatting."""
 
 import logging
+import os
 import re
+import shutil
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -69,7 +71,10 @@ def merge_chunk_lines(
         stats.kept = len(cur_lines)
         return list(cur_lines), stats
 
-    prev_last = max(line.timestamp for line in prev_lines)
+    # The previous chunk's last line (model order), not the max: one stray late timestamp in a
+    # chunk that stopped early must not make the next chunk's genuine overlap lines "covered".
+    timed = [line for line in prev_lines if not line.timestamp_guessed]
+    prev_last = (timed or prev_lines)[-1].timestamp
     # Only lines near the previous chunk's end can be echoed; the time tolerance in
     # _is_echo restricts matches to those.
     candidates = list(prev_lines)
@@ -88,7 +93,7 @@ def merge_chunk_lines(
                 stats.echo_dropped += 1
                 continue
         if not handed_over:
-            if line.timestamp < prev_last - HANDOVER_SLACK_S:
+            if line.timestamp < prev_last - HANDOVER_SLACK_S and not line.timestamp_guessed:
                 stats.covered_dropped += 1
                 continue
             handed_over = True
@@ -96,6 +101,28 @@ def merge_chunk_lines(
 
     stats.kept = len(kept)
     return kept, stats
+
+
+def backup_path(path: Path) -> Path:
+    """meeting.txt -> meeting.txt.bak"""
+    return path.with_name(path.name + ".bak")
+
+
+def atomic_write(path: Path, content: str, backup: bool = True) -> None:
+    """Write via a temp file + rename; keep an existing file as ``<name>.bak``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        if backup and path.exists():
+            shutil.copy2(path, backup_path(path))
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 class OutputHandler:
@@ -138,14 +165,15 @@ class OutputHandler:
         kept in the order the model produced it, including lines with equal or slightly
         out-of-order timestamps (e.g. a backchannel and the reply in the same second).
 
-        For chunk N > 0, with ``prev_last`` = latest timestamp of chunk N-1:
+        For chunk N > 0, with ``prev_last`` = timestamp of chunk N-1's last (timed) line:
         - Echo: a line at or before ``prev_last`` (+ tolerance) whose text matches one of
           chunk N-1's lines in the overlap (normalized text, timestamp within
           ``ECHO_TIME_TOLERANCE_S``) is the echoed context and is dropped. Each chunk N-1
           line absorbs at most one echo, so genuine repeats ("Yeah." "Yeah.") survive.
         - Covered: until the first kept line of chunk N, lines clearly before
           ``prev_last`` (by more than ``HANDOVER_SLACK_S``) re-transcribe audio that
-          chunk N-1 already covered, and are dropped.
+          chunk N-1 already covered, and are dropped. Lines whose timestamp was guessed
+          (garbled) are never dropped this way.
         - Everything from the first kept line on is kept (except later echo matches).
 
         Args:
@@ -209,13 +237,7 @@ class OutputHandler:
         else:
             content = self.format_transcription(job)
         
-        # Ensure output directory exists
-        job.output_file.parent.mkdir(parents=True, exist_ok=True)
-        
-        # Write file
-        with open(job.output_file, 'w', encoding='utf-8') as f:
-            f.write(content)
-        
+        atomic_write(job.output_file, content)
         logger.info(f"Transcription written: {len(content)} characters")
     
     def create_summary_report(self, job: TranscriptionJob) -> str:

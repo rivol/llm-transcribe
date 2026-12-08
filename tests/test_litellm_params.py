@@ -28,7 +28,7 @@ def test_effective_thinking_config(model, effort, thinking):
     params = LLMClient(model, effort).effective_request_params()
     for key, value in thinking.items():
         assert params["thinkingConfig"][key] == value
-    assert params["max_output_tokens"] == 65536
+    assert params["max_output_tokens"] == 24576
     assert "temperature" not in params
 
 
@@ -129,7 +129,7 @@ def test_defaults_are_argon_low():
     assert defaults.DEFAULT_CHUNK_DURATION_MINUTES == 10 and defaults.DEFAULT_OVERLAP_DURATION_MINUTES == 1
     params = client.effective_request_params()
     assert params["thinkingConfig"]["thinkingLevel"] == "low"
-    assert params["max_output_tokens"] == 65536
+    assert params["max_output_tokens"] == 24576
     assert "temperature" not in params
     assert len(params["safety_settings"]) == 4
 
@@ -142,4 +142,4 @@ def test_defaults_are_argon_low():
     ("unknown-provider/xyz", 65536),
 ])
 def test_max_tokens_clamped_to_model_limit(model, expected):
-    assert LLMClient(model, "low").request_params()["max_tokens"] == expected
+    assert LLMClient(model, "low", max_tokens=65536).request_params()["max_tokens"] == expected

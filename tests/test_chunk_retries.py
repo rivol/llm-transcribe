@@ -32,7 +32,7 @@ class TestRequestParams:
         mock_completion.return_value = fake_response(CLEAN)
         LLMClient("gemini/x", "medium").transcribe_chunk(chunk(), b"a")
         kwargs = mock_completion.call_args.kwargs
-        assert kwargs["max_tokens"] == defaults.DEFAULT_MAX_TOKENS >= 32000
+        assert kwargs["max_tokens"] == defaults.DEFAULT_MAX_TOKENS == 24576
         assert "temperature" not in kwargs  # not sent by default
         assert kwargs["reasoning_effort"] == "medium"
         assert kwargs["model"] == "gemini/x"
@@ -96,7 +96,7 @@ class TestRetries:
         assert result.lines[-1].timestamp == 180.0
 
     def test_unparsed_lines_trigger_retry(self, mock_completion):
-        bad = "\n".join(["[00:01] A: x"] * 8 + ["[99:00] B: garbled", "[98:00] B: garbled"])
+        bad = "\n".join([f"[00:0{i}] A: line {i}" for i in range(8)] + ["[99:00] B: garbled", "[98:00] B: garbled"])
         mock_completion.side_effect = [fake_response(bad), fake_response(CLEAN)]
         result = LLMClient().transcribe_chunk(chunk(), b"a")
         assert mock_completion.call_count == 2
@@ -104,7 +104,7 @@ class TestRetries:
         assert result.status == "ok"
 
     def test_ten_percent_unparsed_is_accepted(self, mock_completion):
-        text = "\n".join(["[00:01] A: x"] * 9 + ["[99:00] B: garbled"])
+        text = "\n".join([f"[00:0{i}] A: line {i}" for i in range(9)] + ["[99:00] B: garbled"])
         mock_completion.return_value = fake_response(text)
         result = LLMClient().transcribe_chunk(chunk(), b"a")
         assert mock_completion.call_count == 1
@@ -269,3 +269,20 @@ class TestTimeout:
         mock_completion.return_value = fake_response(CLEAN)
         LLMClient(timeout=1200).transcribe_chunk(chunk(), b"a")
         assert mock_completion.call_args.kwargs["timeout"] == 1200
+
+
+class TestMissingRangesDegraded:
+    def test_degraded_covers_only_to_last_timed_line(self, temp_dir):
+        job = _job(temp_dir, CHUNKS, [_result(0), _result(1, "degraded", last_ts=700), _result(2)])
+        assert job.missing_ranges() == [(700.0, 1080.0)]
+
+    def test_degraded_with_only_guessed_times_covers_nothing(self, temp_dir):
+        r1 = _result(1, "degraded", last_ts=540)
+        r1.lines[0].timestamp_guessed = True
+        job = _job(temp_dir, CHUNKS, [_result(0), r1, _result(2)])
+        assert job.missing_ranges() == [(600.0, 1080.0)]
+
+    def test_silent_chunk_counts_as_covered(self, temp_dir):
+        r2 = TranscriptionResult(chunk_index=2, lines=[], raw_response="", model_used="m", processing_time_seconds=0, status="silent")
+        job = _job(temp_dir, CHUNKS, [_result(0), _result(1), r2])
+        assert job.missing_ranges() == []

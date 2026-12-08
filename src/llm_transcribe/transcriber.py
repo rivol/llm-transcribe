@@ -3,10 +3,11 @@
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from . import defaults
-from .audio import AudioProcessor
+from .audio import AudioProcessor, UploadTooLargeError
+from .silence import loudness_per_second
 from .llm_client import LLMClient
 from .models import ChunkData, Config, TranscriptionJob, TranscriptionResult
 
@@ -79,6 +80,12 @@ class TranscriptionEngine:
         
         # Update job with chunks
         job.chunks = chunks
+        job.loudness = loudness_per_second(audio)
+        silence = job.silence_map()
+        if silence is not None:
+            logger.info(
+                f"Loudness: speech level {silence.speech_level} dBFS, silence below {silence.threshold:.1f} dBFS"
+            )
         
         logger.info(f"Job prepared: {len(chunks)} chunks to process")
         return job
@@ -136,6 +143,19 @@ class TranscriptionEngine:
         
         chunk = job.chunks[chunk_index]
         
+        silence = job.silence_map()
+        if silence is not None and silence.is_silent(chunk.start_time_seconds, chunk.end_time_seconds):
+            # Never send silence: the model invents speech for it (seen on argon)
+            sound = silence.sound_seconds(chunk.start_time_seconds, chunk.end_time_seconds)
+            logger.info(f"Chunk {chunk_index} is silent ({sound}s above {silence.threshold:.1f} dBFS); not sent")
+            if progress_callback:
+                progress_callback(chunk_index, len(job.chunks), f"Chunk {chunk_index + 1}/{len(job.chunks)} silent")
+            return TranscriptionResult(
+                chunk_index=chunk_index, lines=[], raw_response="", model_used=self.llm_client.model,
+                processing_time_seconds=0.0, status="silent", problems=[],
+                chunk_start_seconds=chunk.start_time_seconds, chunk_end_seconds=chunk.end_time_seconds,
+            )
+        
         # Extract context from previous chunk if available
         context = None
         if chunk_index > 0 and job.results:
@@ -145,7 +165,15 @@ class TranscriptionEngine:
                 context = self.extract_context(previous_results[0], chunk.start_time_seconds) or None
         
         # Convert audio to bytes
-        audio_bytes, mime_type = self.audio_processor.export_chunk_for_upload(chunk)
+        try:
+            audio_bytes, mime_type = self.audio_processor.export_chunk_for_upload(chunk)
+        except UploadTooLargeError as e:
+            logger.error(str(e))
+            return TranscriptionResult(
+                chunk_index=chunk_index, lines=[], raw_response=f"Error: {e}", model_used=self.llm_client.model,
+                processing_time_seconds=0.0, status="failed", problems=[f"upload too large: {e}"],
+                chunk_start_seconds=chunk.start_time_seconds, chunk_end_seconds=chunk.end_time_seconds,
+            )
         logger.info(
             f"Chunk {chunk_index} upload: {len(audio_bytes) / 1e6:.2f} MB {mime_type} "
             f"({len(audio_bytes) * 4 / 3 / 1e6:.2f} MB base64)"
@@ -165,13 +193,15 @@ class TranscriptionEngine:
         return result
     
     def process_job(self, job: TranscriptionJob, progress_callback: Optional[Callable] = None,
-                    result_callback: Optional[Callable[[ChunkData, TranscriptionResult], None]] = None) -> TranscriptionJob:
+                    result_callback: Optional[Callable[[ChunkData, TranscriptionResult], None]] = None,
+                    reuse: Optional[Dict[int, TranscriptionResult]] = None) -> TranscriptionJob:
         """Process entire transcription job.
         
         Args:
             job: TranscriptionJob to process
             progress_callback: Optional callback for progress updates
             result_callback: Optional callback(chunk, result) after each chunk (e.g. raw sidecar)
+            reuse: Results of an earlier run to use instead of calling the API (--resume)
             
         Returns:
             Completed TranscriptionJob
@@ -185,7 +215,13 @@ class TranscriptionEngine:
             for chunk_index in range(len(job.chunks)):
                 logger.info(f"Processing chunk {chunk_index + 1}/{len(job.chunks)}")
                 
-                result = self.process_chunk(job, chunk_index, progress_callback)
+                if reuse and chunk_index in reuse:
+                    result = reuse[chunk_index]
+                    logger.info(f"Chunk {chunk_index}: reusing {result.status} result from the earlier run")
+                    if progress_callback:
+                        progress_callback(chunk_index, len(job.chunks), f"Chunk {chunk_index + 1}/{len(job.chunks)} reused")
+                else:
+                    result = self.process_chunk(job, chunk_index, progress_callback)
                 job.results.append(result)
                 if result_callback:
                     result_callback(job.chunks[chunk_index], result)

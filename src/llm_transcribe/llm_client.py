@@ -12,6 +12,7 @@ import litellm
 from litellm import completion, completion_cost
 
 from . import defaults
+from .quality import find_long_lines, find_repetition
 from .models import ChunkAttempt, ChunkData, ParseStats, TranscriptionLine, TranscriptionResult
 from .timestamp_utils import format_timestamp, parse_timestamp_from_text
 
@@ -135,8 +136,11 @@ MAX_SPEAKER_WORDS = 6
 
 # Timestamp at line start: "[MM:SS]", "[M:SS]", "[HH:MM:SS]", also with a missing or garbled
 # closing bracket ("[05:37: Speaker 1: ...", "[05:37 Speaker 1: ...").
+_TS_PART = r"\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?"
 _TS_RE = re.compile(
-    r"^\[\s*(?P<ts>\d{1,2}:\d{2}(?::\d{2})?)\s*(?P<close>\]|\)|:(?!\d)|(?=\s)|$)\s*(?P<rest>.*)$"
+    r"^[\[(]\s*(?P<ts>" + _TS_PART + r")"
+    r"(?:\s*[-–]\s*" + _TS_PART + r")?"  # "[05:37 - 05:45]": a range, use its start
+    r"\s*(?P<close>\]|\)|:(?!\d)|(?=\s)|$)\s*(?P<rest>.*)$"
 )
 _STRICT_RE = re.compile(r"^\[\d{1,2}:\d{2}\]\s*[^:]+:\s")
 # "Speaker: text" - the colon must not be followed by a digit, so "12:30 PM" is not a speaker
@@ -144,6 +148,7 @@ _SPEAKER_RE = re.compile(r"^(?P<speaker>[^:]+?)\s*:(?!\d)\s*(?P<text>.*)$")
 
 
 def _timestamp_to_seconds(ts: str) -> Optional[float]:
+    ts, _, fraction = ts.replace(",", ".").partition(".")
     parts = [int(p) for p in ts.split(":")]
     if len(parts) == 2:
         minutes, seconds = parts
@@ -154,7 +159,7 @@ def _timestamp_to_seconds(ts: str) -> Optional[float]:
             return None
     if seconds >= 60:
         return None
-    return float(hours * 3600 + minutes * 60 + seconds)
+    return float(hours * 3600 + minutes * 60 + seconds) + (float(f"0.{fraction}") if fraction else 0.0)
 
 
 def _split_speaker(rest: str) -> tuple[Optional[str], str]:
@@ -175,10 +180,12 @@ def parse_transcript_text(
 ) -> tuple[List[TranscriptionLine], ParseStats]:
     """Parse an LLM response into lines with absolute timestamps, plus parse stats.
 
-    Accepts ``[MM:SS]``, ``[M:SS]`` and ``[HH:MM:SS]`` (relative to the chunk), a missing or
-    garbled closing bracket, and markdown bold. A timestamp outside the chunk
+    Accepts ``[MM:SS]``, ``[M:SS]`` and ``[HH:MM:SS]`` (relative to the chunk), optionally with
+    milliseconds (``[00:05:37.250]``), ranges (``[05:37 - 05:45]``, start is used), round
+    brackets (``(05:37)``), a missing or garbled closing bracket, and markdown bold. A timestamp outside the chunk
     (0 .. duration + slack) or with invalid values is treated as garbled and gets the
-    previous line's time. A line without a timestamp is appended to the previous line.
+    previous line's time (flagged ``timestamp_guessed``), unless it is in range as an absolute
+    time, i.e. ``ts - chunk_start`` is inside the chunk. A line without a timestamp is appended to the previous line.
     A "speaker" longer than ~40 chars / 6 words is treated as text (speaker "Unknown").
     """
     stats = ParseStats()
@@ -216,17 +223,31 @@ def parse_transcript_text(
 
         relative = _timestamp_to_seconds(m.group("ts"))
         bad_ts = relative is None or relative < 0 or (max_relative is not None and relative > max_relative)
-        if bad_ts:
+        absolute = (
+            bad_ts
+            and relative is not None
+            and max_relative is not None
+            and chunk_start_seconds > 0
+            and 0 <= relative - chunk_start_seconds <= max_relative
+        )
+        if absolute:
+            # The model wrote absolute time (e.g. [45:10] in the chunk starting at 45:00)
+            timestamp = relative
+            bad_ts = False
+            stats.absolute_timestamp += 1
+            logger.debug(f"Absolute timestamp in chunk at {chunk_start_seconds:.0f}s: {line}")
+        elif bad_ts:
             timestamp = lines[-1].timestamp if lines else chunk_start_seconds
             stats.bad_timestamp += 1
             logger.debug(f"Garbled/out-of-range timestamp, using previous line's time: {line}")
         else:
             timestamp = chunk_start_seconds + relative
 
-        if not (strict and not bad_ts):
+        clean_line = strict and not bad_ts and not absolute
+        if not clean_line:
             logger.debug(f"Salvaged line: {line}")
-        lines.append(TranscriptionLine(timestamp=timestamp, speaker=speaker, text=text))
-        strict_flags.append(strict and not bad_ts)
+        lines.append(TranscriptionLine(timestamp=timestamp, speaker=speaker, text=text, timestamp_guessed=bad_ts))
+        strict_flags.append(clean_line)
 
     # A timestamp+speaker line whose text never arrived (no continuation) carries nothing
     kept: List[TranscriptionLine] = []
@@ -592,7 +613,7 @@ If you are provided with context from a previous chunk, use it to maintain speak
         lines, _ = parse_transcript_text(response_text, chunk_start_seconds, chunk_duration_seconds)
         return lines
     
-    def _attempt_problems(self, attempt: ChunkAttempt) -> List[str]:
+    def _attempt_problems(self, attempt: ChunkAttempt, lines: Optional[List[TranscriptionLine]] = None) -> List[str]:
         """Reasons an attempt should be retried (empty list = clean)."""
         problems = []
         if attempt.error is not None:
@@ -606,17 +627,28 @@ If you are provided with context from a previous chunk, use it to maintain speak
             problems.append("no lines parsed")
         elif attempt.parse_stats and attempt.parse_stats.unparsed_ratio > defaults.UNPARSED_RETRY_RATIO:
             problems.append(f"{attempt.parse_stats.unparsed_ratio:.0%} unparsed lines")
+        if lines:
+            repetition = find_repetition(lines)
+            if repetition:
+                problems.append(f"repetition: {repetition}")
+            long_lines = find_long_lines(lines)
+            if long_lines:
+                problems.append(f"long lines: {', '.join(long_lines[:3])}")
         return problems
     
     @staticmethod
     def _attempt_rank(attempt: ChunkAttempt) -> tuple:
-        """Sort key for picking the best attempt: higher is better."""
-        stats = attempt.parse_stats
-        unparsed = stats.unparsed_ratio if stats else 1.0
+        """Sort key for picking the best attempt: higher is better.
+        
+        Clean (stop, no problems) first, then not repetitive, not truncated, fewer problems.
+        Line count only breaks ties, so a looping attempt with many lines never wins.
+        """
         return (
             attempt.line_count > 0,
+            not attempt.problems,
+            not any(p.startswith("repetition") for p in attempt.problems),
             attempt.finish_reason != "length",
-            unparsed <= defaults.UNPARSED_RETRY_RATIO,
+            -len(attempt.problems),
             attempt.line_count,
         )
     
@@ -670,12 +702,7 @@ If you are provided with context from a previous chunk, use it to maintain speak
                 attempt.cost = call.cost
                 attempt.reasoning_content = call.reasoning_content
                 logger.debug(f"LLM Response:\n{call.text}")
-                
-                lines, parse_stats = parse_transcript_text(call.text, chunk.start_time_seconds, chunk_duration)
-                attempt.parse_stats = parse_stats
-                attempt.line_count = len(lines)
-                attempt.last_timestamp = max((ln.timestamp for ln in lines), default=None)
-                parsed_lines[attempt_no] = lines
+                parsed_lines[attempt_no] = self._parse_attempt(attempt, chunk)
             except Exception as e:
                 logger.error(f"Error transcribing chunk {chunk.chunk_index} (attempt {attempt_no}): {e}")
                 attempt.error = f"{type(e).__name__}: {e}"
@@ -685,7 +712,7 @@ If you are provided with context from a previous chunk, use it to maintain speak
                     attempt.usage = e.usage
                     attempt.cost = e.cost
             attempt.processing_time_seconds = time.time() - attempt_start
-            attempt.problems = self._attempt_problems(attempt)
+            attempt.problems = self._attempt_problems(attempt, parsed_lines.get(attempt_no))
             attempts.append(attempt)
             
             if not attempt.problems:
@@ -705,7 +732,29 @@ If you are provided with context from a previous chunk, use it to maintain speak
                 if wait:
                     _sleep(wait)
         
-        processing_time = time.time() - start_time
+        return self._finalize_chunk(chunk, attempts, parsed_lines, time.time() - start_time)
+    
+    def _parse_attempt(self, attempt: ChunkAttempt, chunk: ChunkData) -> List[TranscriptionLine]:
+        """Parse an attempt's raw response; fills its parse stats, line count and last timestamp."""
+        chunk_duration = chunk.end_time_seconds - chunk.start_time_seconds
+        lines, parse_stats = parse_transcript_text(attempt.raw_response, chunk.start_time_seconds, chunk_duration)
+        attempt.parse_stats = parse_stats
+        attempt.line_count = len(lines)
+        attempt.last_timestamp = max((ln.timestamp for ln in lines), default=None)
+        return lines
+    
+    def reevaluate_attempts(self, chunk: ChunkData, attempts: List[ChunkAttempt], processing_time: float = 0.0) -> TranscriptionResult:
+        """Re-parse stored attempts with the current parser and checks (no API calls)."""
+        parsed_lines: dict = {}
+        for attempt in attempts:
+            if attempt.error is None:
+                parsed_lines[attempt.attempt] = self._parse_attempt(attempt, chunk)
+            attempt.problems = self._attempt_problems(attempt, parsed_lines.get(attempt.attempt))
+        return self._finalize_chunk(chunk, attempts, parsed_lines, processing_time, log=False)
+    
+    def _finalize_chunk(self, chunk: ChunkData, attempts: List[ChunkAttempt], parsed_lines: dict,
+                        processing_time: float, log: bool = True) -> TranscriptionResult:
+        """Pick the best attempt and derive the chunk status."""
         best = max(attempts, key=self._attempt_rank)
         lines = parsed_lines.get(best.attempt, [])
         
@@ -718,9 +767,30 @@ If you are provided with context from a previous chunk, use it to maintain speak
         else:
             status = "ok"
         
+        if log:
+            self._log_chunk_outcome(chunk, best, status, len(lines), len(attempts), processing_time)
+        
+        return TranscriptionResult(
+            chunk_index=chunk.chunk_index,
+            lines=lines,
+            raw_response=best.raw_response if best.error is None else f"Error: {best.error}",
+            model_used=self.model,
+            processing_time_seconds=processing_time,
+            parse_stats=best.parse_stats,
+            status=status,
+            finish_reason=best.finish_reason,
+            problems=best.problems,
+            attempts=attempts,
+            selected_attempt=best.attempt,
+            chunk_start_seconds=chunk.start_time_seconds,
+            chunk_end_seconds=chunk.end_time_seconds,
+        )
+    
+    def _log_chunk_outcome(self, chunk: ChunkData, best: ChunkAttempt, status: str, line_count: int,
+                           attempt_count: int, processing_time: float) -> None:
         logger.info(
-            f"Transcribed chunk {chunk.chunk_index}: {len(lines)} lines in {processing_time:.2f}s"
-            + (f" ({len(attempts)} attempts)" if len(attempts) > 1 else "")
+            f"Transcribed chunk {chunk.chunk_index}: {line_count} lines in {processing_time:.2f}s"
+            + (f" ({attempt_count} attempts)" if attempt_count > 1 else "")
         )
         stats = best.parse_stats
         if stats and (stats.salvaged or stats.continuation or stats.dropped):
@@ -739,22 +809,6 @@ If you are provided with context from a previous chunk, use it to maintain speak
                     f"{tail_gap:.0f}s before chunk end {format_timestamp(chunk.end_time_seconds)} "
                     f"(trailing silence, or output stopped early?)"
                 )
-        
-        return TranscriptionResult(
-            chunk_index=chunk.chunk_index,
-            lines=lines,
-            raw_response=best.raw_response if best.error is None else f"Error: {best.error}",
-            model_used=self.model,
-            processing_time_seconds=processing_time,
-            parse_stats=best.parse_stats,
-            status=status,
-            finish_reason=best.finish_reason,
-            problems=best.problems,
-            attempts=attempts,
-            selected_attempt=best.attempt,
-            chunk_start_seconds=chunk.start_time_seconds,
-            chunk_end_seconds=chunk.end_time_seconds,
-        )
     
     def _max_tokens_for_model(self) -> int:
         """--max-tokens, capped at the model's max output tokens if litellm knows it."""

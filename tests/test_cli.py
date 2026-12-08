@@ -7,7 +7,7 @@ from pydub import AudioSegment
 from typer.testing import CliRunner
 
 from src.llm_transcribe import cli
-from tests.conftest import fake_response
+from tests.conftest import fake_response, speech_like
 
 runner = CliRunner()
 
@@ -15,7 +15,7 @@ runner = CliRunner()
 @pytest.fixture
 def wav(temp_dir):
     path = temp_dir / "meeting.wav"
-    AudioSegment.silent(duration=150_000, frame_rate=8000).export(path, format="wav")
+    speech_like(150_000).export(path, format="wav")
     return path
 
 
@@ -111,7 +111,7 @@ def test_raw_sidecar_written(wav, temp_dir, mock_completion):
     assert prov["litellm_version"]
     assert len(prov["prompt_sha256"]) == 64
     assert {k: v for k, v in prov["request_params"].items() if k != "safety_settings"} == {
-        "max_tokens": 65536, "reasoning_effort": "medium"
+        "max_tokens": 24576, "reasoning_effort": "medium"
     }
     assert prov["safety_settings"] == prov["request_params"]["safety_settings"]
     assert {s["threshold"] for s in prov["safety_settings"]} == {"BLOCK_NONE"}
@@ -179,7 +179,7 @@ def test_end_of_run_summary_on_stderr_and_sidecar(wav, temp_dir, mock_completion
 def test_overlap_context_echo_end_to_end(temp_dir, mock_completion):
     """2-min chunks with 1-min overlap: context is sent relative, echoed, and removed once."""
     wav = temp_dir / "m.wav"
-    AudioSegment.silent(duration=210_000, frame_rate=8000).export(wav, format="wav")
+    speech_like(210_000).export(wav, format="wav")
     mock_completion.side_effect = [
         # chunk 0: 0-120 s
         fake_response("[00:10] A: hello\n[01:10] B: in the overlap\n[01:50] A: Yeah, that"),

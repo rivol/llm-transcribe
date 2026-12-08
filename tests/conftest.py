@@ -120,3 +120,10 @@ def fake_response(text, finish_reason="stop", prompt_tokens=1000, completion_tok
         },
         model="gemini-3.1-pro-preview",
     )
+
+
+def speech_like(duration_ms, frame_rate=8000, volume=-20.0):
+    """A tone at speech level (silent audio is no longer sent to the model)."""
+    from pydub.generators import Sine
+
+    return Sine(220, sample_rate=frame_rate).to_audio_segment(duration=duration_ms, volume=volume)

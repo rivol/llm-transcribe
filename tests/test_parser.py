@@ -84,11 +84,11 @@ class TestRangeCheck:
         assert stats.bad_timestamp == 1
         assert stats.salvaged == 1
 
-    def test_absolute_timestamp_in_late_chunk_is_garbled(self):
-        """Chunk starting at 45:00: an absolute [52:10] is out of the 10-min relative range."""
+    def test_absolute_timestamp_in_late_chunk_is_accepted(self):
+        """Chunk starting at 45:00: [52:10] is out of the relative range, but valid as absolute."""
         lines, stats = parse("[02:00] A: ok\n[52:10] B: absolute", start=2700.0)
-        assert lines[1].timestamp == lines[0].timestamp == 2820.0
-        assert stats.bad_timestamp == 1
+        assert lines[1].timestamp == 3130.0
+        assert stats.absolute_timestamp == 1 and stats.bad_timestamp == 0
 
     def test_slack_beyond_chunk_end_allowed(self):
         lines, stats = parse("[10:20] A: just past the end", duration=600.0)
@@ -161,3 +161,43 @@ class TestContinuationAndSpeakers:
         _, stats = parse(text)
         assert stats.total == 10
         assert stats.unparsed_ratio == pytest.approx(0.2)
+
+
+class TestExtraFormats:
+    @pytest.mark.parametrize(
+        "line, expected",
+        [
+            ("[05:37 - 05:45] Speaker 1: Hello", 337.0),
+            ("[05:37-05:45] Speaker 1: Hello", 337.0),
+            ("[00:05:37 – 00:05:45] Speaker 1: Hello", 337.0),
+            ("(05:37) Speaker 1: Hello", 337.0),
+            ("[00:05:37.250] Speaker 1: Hello", 337.25),
+            ("[05:37.5] Speaker 1: Hello", 337.5),
+            ("[00:05:37,250] Speaker 1: Hello", 337.25),
+        ],
+    )
+    def test_formats(self, line, expected):
+        lines, stats = parse(line)
+        assert (lines[0].timestamp, lines[0].speaker, lines[0].text) == (expected, "Speaker 1", "Hello")
+        assert stats.salvaged == 1 and stats.continuation == 0
+
+    def test_millisecond_timestamp_formats_without_fraction(self):
+        lines, _ = parse("[00:05:37.250] A: x")
+        assert str(lines[0]) == "[00:05:37] A: x"
+
+
+class TestAbsoluteTimestamps:
+    def test_absolute_in_late_chunk_accepted(self):
+        lines, stats = parse("[45:10] A: x\n[45:40] B: y", start=2700.0)
+        assert [ln.timestamp for ln in lines] == [2710.0, 2740.0]
+        assert stats.absolute_timestamp == 2 and stats.bad_timestamp == 0
+        assert stats.salvaged == 2 and stats.unparsed_ratio == 0.0
+        assert not any(ln.timestamp_guessed for ln in lines)
+
+    def test_out_of_range_both_ways_still_guessed(self):
+        lines, stats = parse("[01:00] A: x\n[59:10] B: y", start=540.0)
+        assert lines[1].timestamp_guessed and stats.bad_timestamp == 1
+
+    def test_first_chunk_never_absolute(self):
+        _, stats = parse("[11:00] A: x", start=0.0)
+        assert stats.bad_timestamp == 1 and stats.absolute_timestamp == 0

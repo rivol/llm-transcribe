@@ -69,6 +69,7 @@ class TestProcessChunkContext:
         ]
         job.results = [result(0, prev_lines)]
         job.context = None
+        job.silence_map = lambda: None
         return job
 
     def test_context_passed_from_overlap(self):

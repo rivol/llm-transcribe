@@ -53,12 +53,15 @@ settings) are defined in one place, `src/llm_transcribe/defaults.py`; `llm-trans
 ### Request settings
 
 - **Model / effort**: `gemini/gemini-4-argon` at `--effort low` (thinkingLevel low; Google's own default is medium).
-- **`--max-tokens`**: 65536 (Google's gemini-4 default), sent explicitly so it is recorded; capped at the model's
-  limit from litellm's model map. On Gemini it covers thinking *and* transcript.
+- **`--max-tokens`**: 24576, capped at the model's limit from litellm's model map. On Gemini it covers thinking
+  *and* transcript. Real chunks used at most ~4k output tokens at low and ~12k at high; the cap limits what a
+  looping attempt can cost. Raise it for `--effort high` on long chunks if you see `chunk_truncated`.
 - **Temperature**: not sent by default. `--temperature` is passed to models that use it, but dropped for
   `gemini-4*` (Google: sampling params are ignored and should be removed).
 - **`--timeout`**: 900 s per request (Google recommends >= 15 min for gemini-4).
-- **`--upload-format`**: `flac` (default; mono, <= 16 kHz, lossless, ~10x smaller than WAV) or `wav` (as decoded).
+- **`--upload-format`**: `flac` (default; mono, <= 16 kHz via ffmpeg, lossless, ~10x smaller than WAV) or `wav`
+  (as decoded). A chunk over 15 MB base64 falls back to 16 kHz / 8 kHz FLAC, or fails with a hint to use a
+  smaller `--chunk-duration` (Gemini's inline request limit is ~20 MB).
 - **Safety**: for Gemini models all configurable harm categories (harassment, hate speech, sexually explicit,
   dangerous content) are set to `BLOCK_NONE`, so swearing doesn't get a chunk blocked.
 
@@ -73,19 +76,59 @@ litellm is pinned (`litellm==1.109.1`) because minor litellm releases have chang
   so e.g. `gemini-3.1-pro-preview --effort medium` meant a 2048-token budget there, but `thinkingLevel: medium` now.
 
 The effective params litellm derives (incl. `thinkingConfig`) are logged with `-v` and recorded in the raw sidecar.
-On Gemini, thinking tokens count against `--max-tokens` (default 65536).
+On Gemini, thinking tokens count against `--max-tokens` (default 24576).
+
+### Runtime
+
+About 4 s per audio minute at `--effort low` with FLAC (a 34-min meeting took ~2 min); `--effort high` is
+several times slower (~15 s per audio minute in testing, under concurrent load), and retries add
+15 s / 60 s of backoff per failing chunk (worst case per chunk: 3 x the 900 s timeout). Run anything over ~20 min
+in the background (or with a 10+ min timeout) when driving the tool from an agent or script.
 
 ### Exit codes
 
-- `0`: complete transcript.
-- `1`: error (bad input, setup or export failure, interrupted).
-- `2`: transcript written, but parts of the audio are missing (a chunk failed, or stayed truncated after
-  retries and the next chunk's overlap does not cover the gap). The missing time ranges are printed on stderr.
+| code | meaning | what to do |
+|---|---|---|
+| `0` | clean: complete transcript, no problems | use it |
+| `1` | error, or no usable transcript (every chunk failed, e.g. bad API key; or the audio is silent). **Nothing is written**; an existing transcript is left untouched | fix the cause (key, file, network) and re-run |
+| `2` | transcript written, but incomplete or with problems: see `Problems:` on stderr and the sidecar `summary` | read the problems; for failed/missing chunks re-run with `--resume` (only those chunks are re-sent); for quality problems use the transcript with care |
+| `3` | the output exists and was not replaced (no `-y`, and stdin is not a terminal, or the prompt was declined) | pass `-y` (the old file is kept as `<name>.bak`) or `--resume` |
+
+Problems reported (each makes the exit code 2):
+
+- `missing_audio`: time ranges no chunk transcribed (failed, truncated, or degraded chunks).
+- `chunk_failed` / `chunk_truncated` / `chunk_degraded`: a chunk that did not end `ok` after retries
+  (degraded: e.g. partial output with `finish_reason=content_filter`, >10% unparsed lines, a repetition loop, giant lines).
+- `tail_gap`: a chunk (not the last) stops more than 90 s before its end and that audio is not silent.
+- `lines_dropped`: more than 2 lines dropped by the parser or as already-covered overlap.
+- `long_lines`: lines over 150 words (the model ignored the ~15 s per line rule; timestamps are coarse there).
+- `repetition`: a repetition loop (3+ near-identical lines in a row from one speaker, or a phrase repeated 5+ times in a line).
+- `lines_in_silence`: lines that start inside 20+ s of silence (measured locally): very likely invented.
 
 Chunks are retried (`--chunk-retries`, default 2) on transient API errors (timeouts, connection errors, 429,
 5xx; with 15 s / 60 s backoff), on empty or blocked responses (`finish_reason=content_filter`), when the output
-was truncated (`finish_reason=length`), when more than 10% of its lines could not be placed in time, or when no
-lines were parsed. Auth and bad-request errors fail immediately.
+was truncated (`finish_reason=length`), when more than 10% of its lines could not be placed in time, on a
+repetition loop or giant lines, or when no lines were parsed. Auth and bad-request errors fail immediately.
+
+### Silence
+
+Each second's loudness is measured locally. A chunk with fewer than 3 s of sound (above
+max(-55 dBFS, speech level - 35 dB)) is **not sent** (status `silent`): the model invents speech for silence.
+Lines that still land in 20+ s of silence are reported as `lines_in_silence`, not deleted.
+
+### Rebuild and resume
+
+```sh
+# Rebuild a transcript from its sidecar with the current parser/merge (no API calls)
+llm-transcribe --from-sidecar meeting.transcript.raw.jsonl -o meeting.transcript.txt -y
+
+# After exit 2 (or a killed run): re-send only the chunks that are not ok; implies -y
+llm-transcribe -m gemini/gemini-4-argon --effort low -c "..." -o meeting.transcript.txt --resume meeting.mkv
+```
+
+`--resume` needs the same input, model, effort, request params, prompt, chunking, upload format and `-c`
+context as the run that wrote the sidecar; otherwise it exits 1. Replacing a transcript keeps the old one as
+`<name>.bak` (and the old sidecar as `<name>.raw.jsonl.bak`).
 
 ### Raw sidecar
 

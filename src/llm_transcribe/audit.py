@@ -94,6 +94,8 @@ def build_provenance(engine, job: TranscriptionJob, argv: Optional[List[str]] = 
         "timeout_seconds": client.timeout,
         "prompt_sha256": client.prompt_sha256,
         "meeting_context": job.context,
+        "silence": job.silence_map().info() if job.loudness else None,
+        "loudness_dbfs": job.loudness,
         "upload_format": job.config.upload_format,
         "flac_max_sample_rate": defaults.FLAC_MAX_SAMPLE_RATE,
         "chunk_duration_minutes": job.config.chunk_duration_minutes,
@@ -123,6 +125,7 @@ def chunk_record(chunk: Optional[ChunkData], result: TranscriptionResult, model:
         "line_count": len(result.lines),
         "processing_time_seconds": result.processing_time_seconds,
         "context_sent": result.context_sent,
+        "reused": result.reused,
         "upload_mime_type": result.upload_mime_type,
         "upload_bytes": result.upload_bytes,
         "raw_text": result.raw_response,
@@ -136,6 +139,9 @@ class RawSidecar:
     def __init__(self, path: Path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists() and self.path.stat().st_size:
+            # Keep the previous run's audit trail (it may be the only record of a better run)
+            self.path.replace(self.path.with_name(self.path.name + ".bak"))
         self.path.write_text("", encoding="utf-8")
 
     def write(self, record: dict) -> None:
@@ -147,8 +153,19 @@ class RawSidecar:
 
 
 def read_sidecar(path: Path) -> List[dict]:
+    """Records of a sidecar; a partial last line (killed mid-write) is skipped."""
+    records = []
     with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+        lines = [line for line in f if line.strip()]
+    for i, line in enumerate(lines):
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            if i == len(lines) - 1:
+                logger.warning(f"Ignoring incomplete last record in {path}")
+            else:
+                raise
+    return records
 
 
 def format_ranges(ranges: List[Tuple[float, float]]) -> List[str]:
@@ -157,7 +174,7 @@ def format_ranges(ranges: List[Tuple[float, float]]) -> List[str]:
     return [f"{format_timestamp(a).strip('[]')}-{format_timestamp(b).strip('[]')}" for a, b in ranges]
 
 
-def build_run_summary(job: TranscriptionJob, merge_stats, client, exit_code: int) -> dict:
+def build_run_summary(job: TranscriptionJob, merge_stats, client, exit_code: int, problems: Optional[List[dict]] = None) -> dict:
     """End-of-run totals (also the sidecar's final record)."""
     from .models import ParseStats
 
@@ -178,18 +195,21 @@ def build_run_summary(job: TranscriptionJob, merge_stats, client, exit_code: int
             "degraded": statuses.count("degraded"),
             "truncated": statuses.count("truncated"),
             "failed": statuses.count("failed") + never_ran,
+            "silent": statuses.count("silent"),
             "retried": sum(1 for r in job.results if len(r.attempts) > 1),
         },
         "lines": {
             "parsed": totals.parsed,
             "salvaged": totals.salvaged,
             "bad_timestamp": totals.bad_timestamp,
+            "absolute_timestamp": totals.absolute_timestamp,
             "continuation": totals.continuation,
             "dropped": totals.dropped,
             "overlap_echo_removed": sum(m.echo_dropped for m in merge_stats),
             "overlap_retranscribed_removed": sum(m.covered_dropped for m in merge_stats),
             "written": sum(m.kept for m in merge_stats),
         },
+        "problems": problems or [],
         "missing_ranges": format_ranges(missing),
         "missing_ranges_seconds": [[a, b] for a, b in missing],
         "total_cost": client.total_cost,

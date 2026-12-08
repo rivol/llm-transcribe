@@ -155,3 +155,47 @@ class TestOverlapEcho:
         kept, stats = merge_chunk_lines(prev, cur)
         assert [line.text for line in kept] == ["new"]
         assert (stats.input_lines, stats.kept, stats.echo_dropped, stats.covered_dropped) == (4, 1, 2, 1)
+
+
+class TestBadTimestampsThroughMerge:
+    def test_absolute_timestamps_chunk_survives_merge(self, temp_dir):
+        """A chunk at 45:00 emitting absolute [45:10].. must not be deleted as 'covered'."""
+        from src.llm_transcribe.llm_client import parse_transcript_text
+
+        prev_text = "\n".join(f"[{m:02d}:{s:02d}] A: previous {m}:{s}" for m in range(9, 10) for s in range(0, 60, 5))
+        prev, _ = parse_transcript_text(prev_text, 2160.0, 600.0)  # chunk 4: 36:00-46:00
+        cur_text = "\n".join(f"[{45 + i // 6}:{(i % 6) * 10:02d}] B: absolute line {i}" for i in range(20))
+        cur, stats = parse_transcript_text(cur_text, 2700.0, 600.0)  # chunk 5: 45:00-55:00
+        assert stats.absolute_timestamp == 20 and stats.bad_timestamp == 0
+        assert cur[0].timestamp == 2700.0 and cur[-1].timestamp == 2700.0 + 190
+        kept, mstats = merge_chunk_lines(prev, cur)
+        # Before: every line got the chunk start time and all 20 were dropped as covered.
+        # Now only the 5 lines re-transcribing audio before the previous chunk's last line go.
+        assert mstats.covered_dropped == 5
+        assert len(kept) == 15
+        assert min(ln.timestamp for ln in kept) >= 2750
+
+    def test_guessed_timestamps_never_covered_dropped(self):
+        prev = [L(560, "A", "a"), L(590, "B", "b")]
+        cur = [
+            TranscriptionLine(timestamp=540, speaker="C", text="garbled one", timestamp_guessed=True),
+            TranscriptionLine(timestamp=540, speaker="C", text="garbled two", timestamp_guessed=True),
+            L(600, "A", "new"),
+        ]
+        kept, stats = merge_chunk_lines(prev, cur)
+        assert [ln.text for ln in kept] == ["garbled one", "garbled two", "new"]
+        assert stats.covered_dropped == 0
+
+    def test_stray_late_timestamp_does_not_eat_next_overlap(self):
+        """Prev chunk stopped at 8:20 but one line carries a stray 9:58."""
+        prev = [L(400, "A", "a"), L(598, "B", "stray late"), L(500, "A", "really the last line")]
+        cur = [L(545 + i * 5, "C", f"overlap {i}") for i in range(7)]
+        kept, stats = merge_chunk_lines(prev, cur)
+        assert len(kept) == 7
+        assert stats.covered_dropped == 0
+
+    def test_prev_last_ignores_guessed_last_line(self):
+        prev = [L(500, "A", "a"), TranscriptionLine(timestamp=599, speaker="B", text="?", timestamp_guessed=True)]
+        cur = [L(545, "C", "overlap"), L(560, "C", "more")]
+        kept, _ = merge_chunk_lines(prev, cur)
+        assert len(kept) == 2
